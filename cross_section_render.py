@@ -17,8 +17,10 @@ Flag this to UF Research Computing before relying on this in production.
 import base64
 import os
 import re
+from dual_agents.formatter import _cross_section_for_alternative
 
 import openai
+from prompt_logger import _log_prompt
 
 # TODO(rm): move to an env var before sharing/committing this notebook/module
 # — left hardcoded per explicit instruction.
@@ -97,7 +99,7 @@ def _extract_proposed_pairs(alternative: dict) -> list:
         seen.add(key)
         pairs.append((label, width_ft))
 
-    for el in (alternative.get("cross_section") or []):
+    for el in (_cross_section_for_alternative(alternative) or []):
         if not isinstance(el, dict) or not el.get("label"):
             continue
         try:
@@ -243,28 +245,40 @@ def render_alternative_cross_section(
         f"A clean, labeled engineering-style road cross-section diagram "
         f"(horizontal cut, head-on view down the road) for a Complete "
         f"Streets design alternative called \"{name}\".\n\n"
-        f"Existing conditions being redesigned: {geometry_summary}. "
-        f"Road classification: {road_classification or 'unspecified'}, "
-        f"direction: {direction or 'unspecified'}.\n\n"
-        f"Planning goal: {user_query or 'improve safety and multimodal access'}.\n\n"
-        f"What changes in this alternative: {alternative.get('description', '')}\n"
-        f"Design rationale: {alternative.get('rationale', '')}\n"
+        f"Draw ONLY the proposed cross-section listed below. Do NOT draw, "
+        f"label, or otherwise depict the existing/current cross-section — "
+        f"it is given here as background context only, not something to "
+        f"render.\n\n"
+        f"Existing conditions being replaced (context only, do not render): "
+        f"{geometry_summary}. Road classification: "
+        f"{road_classification or 'unspecified'}, direction: "
+        f"{direction or 'unspecified'}.\n"
         f"{proposed_block}"
         f"{row_total_block}"
         f"{row_flag_block}\n"
-        f"Rendering requirements: label each cross-section element with its "
-        f"name and width; color-code travel lanes gray, bike facilities "
+        f"CRITICAL PROPORTIONAL RENDERING REQUIREMENTS:\n"
+        f"- Draw every cross-section element STRICTLY PROPORTIONAL to its "
+        f"explicit width in feet. A 6 ft element must be visually 60% the "
+        f"width of a 10 ft element — do NOT make all elements equal width.\n"
+        f"- Label EVERY element with BOTH its name AND its exact width (e.g. "
+        f"'Sidewalk 6 ft', 'Travel Lane 11 ft'). No element may be unlabeled.\n"
+        f"- The diagram must visually read as a to-scale engineering cross-section, "
+        f"not a schematic icon strip.\n\n"
+        f"Rendering requirements: color-code travel lanes gray, bike facilities "
         f"green, sidewalks light tan, parking blue-gray, medians/green "
         f"space olive green, furniture/utility zone light yellow; include a "
         f"scale bar and the title \"{name}\"; clean technical illustration "
-        f"style suitable for a planning report; highlight what is new or "
-        f"changed versus existing conditions with a subtle callout."
+        f"style suitable for a planning report. This image shows the "
+        f"PROPOSED design only."
     )
 
     if _LOG_PROMPT:
         print(f"  [CrossSectionRender] ── prompt for '{name}' ──────────────────")
         print(prompt)
         print(f"  [CrossSectionRender] ── end prompt ─────────────────────────")
+
+    # concerns2.md Issue #7: log the image-generation prompt to logs/prompts/
+    _log_prompt("gemini_cross_section_image", prompt)
 
     try:
         result = _client().images.generate(

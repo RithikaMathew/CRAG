@@ -21,7 +21,7 @@ class PipelineState(TypedDict):
     persona_evaluations_current: Dict[str, Any]   # Pass A — current-conditions-only eval, no design (doc Phase 3)
     persona_evaluations_by_tier: Dict[str, Any]    # Pass B — full narrative per tier: conventional/transitional/innovative (doc Phase 8)
     persona_scores: Dict[str, Any]
-    architect_obs: str
+    architect_obs: List[dict]
     identified_issues_approved: bool
     design_space: Dict[str, Any]
     architect_consensus: str
@@ -38,7 +38,6 @@ class PipelineState(TypedDict):
     cross_section: Optional[Dict]   # confirmed cross-section after HITL (elements list + metadata)
     hitl_corrected_lane_count: Optional[int]  # HITL-authoritative lane count; overwrites OSM+vision inferences
     router_result: Dict[str, Any]
-    specialist_outputs: List[Dict[str, Any]]
     design_alternatives: List[Dict[str, Any]]
     near_miss_concepts: List[Dict[str, Any]]  # ROW-infeasible-but-interesting concepts, not discarded (Stage 8)
     recommended_alternative_index: int
@@ -226,8 +225,31 @@ def invalidate_cached_state_on_revision_change(state: PipelineState) -> Pipeline
         "near_miss_concepts": [],
     }
     
-    # Only clear architect_obs if it was previously approved (not if it's already fresh)
+    # Previously: cleared architect_obs to None on any revision bump if it had
+    # been approved, relying on forward graph traversal to reach
+    # node_identified_issues again and repopulate it. That assumption breaks
+    # under the notebook HITL workflow, where a correction can be re-applied
+    # at vision_hitl/cross_section_hitl (manually re-running that cell) AFTER
+    # identified_issues_hitl already approved architect_obs in an earlier
+    # pass — the linear graph has no back-edge to re-reach identified_issues
+    # in that scenario, so architect_obs stayed None all the way through to
+    # the Gemini concept prompt ("(none captured)"). Fix: regenerate inline,
+    # synchronously, instead of nulling and hoping. node_identified_issues()
+    # already guards against redundant regeneration
+    # (if architect_obs and identified_issues_approved: return state), so
+    # calling it here is safe and idempotent when nothing actually changed.
     if state.get("identified_issues_approved"):
-        state_updates["architect_obs"] = None
-    
+        merged_state = {**state, **state_updates}
+        from dual_pipeline.hitl_nodes import node_identified_issues
+        regenerated = node_identified_issues(merged_state)
+        state_updates["architect_obs"] = regenerated.get("architect_obs")
+        state_updates["identified_issues_clarifying_questions"] = regenerated.get(
+            "identified_issues_clarifying_questions"
+        )
+        state_updates["identified_issues_approved"] = False
+        print("  [StateInvalidation] Regenerated architect_obs inline "
+              f"({len(state_updates['architect_obs'] or [])} issue(s)) instead "
+              "of nulling — avoids empty issues if this correction bypasses "
+              "normal forward graph traversal back to identified_issues.")
+
     return {**state, **state_updates}

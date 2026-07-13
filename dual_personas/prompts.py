@@ -13,8 +13,6 @@ that typology (and the vision description above) as the basis, produce:
 Embed this as 'road_context' in your JSON output. If OSM/HITL data above states
 lane count explicitly, lane_config MUST match it — do not contradict authoritative data.
 
-{innovation_forcing}
-
 STEP 2 — GENERATE INTERVENTIONS.
 Primary source: what you can see in the vision description above.
 Secondary source: the identified gap list below (STEP 2.5).
@@ -199,9 +197,8 @@ Each alternative object:
     "cross_section_changes": [ {{"label": "...", "action": "add|remove|widen|narrow|unchanged"}} ],
     "recommended": true|false
   }}
-The top-level 'cross_section_changes' MUST be an exact copy of the recommended alternative.
-
-— it is the diagram shown as the primary recommendation, while design_alternatives lets the report render
+The top-level 'cross_section_changes' MUST be an exact copy of the recommended alternative — it
+is the diagram shown as the primary recommendation, while design_alternatives lets the report render
 each option as its own simple cross-section diagram for comparison.
 Draw from GENERAL design-pattern lessons where applicable (do NOT invent or
 reference a specific named street, city, or project — that information is not
@@ -384,6 +381,15 @@ SHARED_RULES_AND_SCHEMA = """SHARED RULES:
 • 'modal_priority': label the single user group this PRIMARILY serves. This is a label
     only — compliance items remain valid regardless of modal priority.
 
+SCOPE CONSTRAINT: each intervention must be a single, bounded physical
+treatment addressing ONE specific deficiency (e.g. "add curb ramps at this
+corner", "install a protected bike lane on this segment"). Do NOT propose a
+comprehensive corridor redesign, a named "concept"/"plan"/"greenway"/
+"corridor" reimagining, or anything that reallocates the full cross-section
+end-to-end — that belongs in design alternatives, not here. If you find
+yourself describing multiple coordinated changes across the whole street as
+one item, split it into separate, narrowly-scoped interventions instead.
+
 Return ONLY valid JSON, no markdown fences:
 {{
   "road_context": {{
@@ -393,12 +399,6 @@ Return ONLY valid JSON, no markdown fences:
     "geometry_type": "mid_block|intersection|driveway",
     "ped_bike_facilities": "...",
     "jurisdiction_context": "..."
-  }},
-  "road_analysis": {{
-    "forcing_questions": [
-      {{"question": "specific tension or opportunity you identified in THIS road",
- "answer": "intervention title it produces, or one-sentence reason skipped"}}
-    ]
   }},
   "interventions": [
     {{
@@ -414,7 +414,6 @@ Return ONLY valid JSON, no markdown fences:
         "slope_constraints": "...",
         "treatment_type": "raised|flush|painted|other",
         "speed_reduction": "existing ~XX km/h → proposed XX km/h, or 'n/a'",
-        "before_after_widths": "REMOVED — do not use. See cross_section_changes.",
         "cross_section_changes": [
           {{"label": "<short plain-English element name>", "action": "add|remove|widen|narrow|unchanged"}}
         ] or 'n/a' (for interventions that don't touch space allocation),
@@ -443,8 +442,7 @@ Return ONLY valid JSON, no markdown fences:
       "rag_sourced_detail": "specific threshold/section/measurement from a retrieved chunk, or 'n/a'",
       "standard_cited": "document name only, OR document + section number ONLY IF that section appears in the RAG chunks above — never invent section numbers",
       "design_dimension": "unique short snake_case label inferred for this intervention",
-      "why_designers_skip": "specific barrier",
-      "forcing_question_answered": "for INNOVATION items: which of Q1-Q7 this answers and how (e.g. 'Q1 — 13-ft lanes exceed 10.5-ft standard at 35 mph, freeing 5 ft per lane'); for COMPLIANCE items: 'n/a'"
+      "why_designers_skip": "specific barrier"
     }}
   ]
 }}

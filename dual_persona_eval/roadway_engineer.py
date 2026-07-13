@@ -25,20 +25,30 @@ def _render_cross_section_facts(cross_section):
     if not elements:
         return ""
     lines = []
+    unlabeled = []
     total_ft = 0.0
     for el in elements:
         label = (el.get("label") or "").strip()
         width = el.get("width_ft")
-        if not label or width is None:
+        if not label:
+            continue
+        if width is None:
+            unlabeled.append(label)
             continue
         lines.append(f"  - {label}: {width:g} ft")
         try:
             total_ft += float(width)
         except (TypeError, ValueError):
             pass
-    if not lines:
+    if not lines and not unlabeled:
         return ""
-    lines.append(f"  - Total curb-to-curb width: {total_ft:g} ft")
+    if lines:
+        lines.append(f"  - Total curb-to-curb width: {total_ft:g} ft")
+    if unlabeled:
+        lines.append(
+            f"  - NOTE: {len(unlabeled)} element(s) present but not numerically "
+            f"widthed ({', '.join(unlabeled)}) — do not assume these are absent."
+        )
     return "\n".join(lines)
 
 
@@ -54,11 +64,13 @@ def format_architect_obs_as_text(issues):
         title = item.get("title", "")
         body = item.get("body", "")
         confidence = item.get("confidence", "")
-        lines.append(f"- {title} [{confidence}]: {body}")
+        priority = item.get("priority", "")
+        pri_str = f" [Priority: {priority}]" if priority else ""
+        lines.append(f"- {title} [{confidence}]{pri_str}: {body}")
     return "\n".join(lines) if lines else "(no issues identified)"
 
 
-def roadway_engineer_observe(vision_desc, query, cross_section=None, osm_context="", correction_memory=None, persona_evaluations_current=None, typology=""):
+def roadway_engineer_observe(vision_desc, query, cross_section=None, osm_context="", correction_memory=None, persona_evaluations_current=None, typology="", community_context=None):
     vision_desc = _scrub_vision(vision_desc)
     has_image = bool(vision_desc and vision_desc.strip())
 
@@ -89,6 +101,21 @@ def roadway_engineer_observe(vision_desc, query, cross_section=None, osm_context
         )
     if osm_block:
         facts_block += f"OSM CORRIDOR DATA:\n{osm_block}\n\n"
+
+    if community_context and isinstance(community_context, dict):
+        _ki = (community_context.get("known_issues") or "").strip()
+        _nlu = (community_context.get("nearby_land_uses") or "").strip()
+        if _ki or _nlu:
+            facts_block += (
+                "COMMUNITY / CRASH DATA CONTEXT (ground identified issues in this "
+                "real-world evidence where it materially supports a finding — do not "
+                "just restate it verbatim as an issue):\n"
+            )
+            if _ki:
+                facts_block += f"  Known issues: {_ki}\n"
+            if _nlu:
+                facts_block += f"  Nearby land uses: {_nlu}\n"
+            facts_block += "\n"
 
     if persona_evaluations_current:
         _persona_lines = []
@@ -162,13 +189,21 @@ def roadway_engineer_observe(vision_desc, query, cross_section=None, osm_context
         f"• Confidence: 'Confirmed · GSV' (seen directly in the image), 'Confirmed · OSM' (from OSM "
         f"data), 'Confirmed · GSV + OSM' (both agree), or 'Inferred · <short basis>' (reasoned from "
         f"available facts but not directly observed) — pick whichever honestly reflects the evidence.\n"
+        f"• Priority: after deciding an issue is real, rate how urgently it needs to be "
+        f"addressed relative to the OTHER issues you are identifying for THIS corridor — "
+        f"'High' (active, unmitigated safety/accessibility hazard to a vulnerable road user), "
+        f"'Medium' (a real deficiency but contributing/secondary rather than an active conflict "
+        f"point), or 'Low' (a design-quality or comfort issue with no direct safety exposure). "
+        f"Base this on the evidence, not on category alone — a wide sidewalk buffer gap is Low "
+        f"even though it is a design category, while an obstructed sightline is High even though "
+        f"it might be tagged street_operations.\n"
         f"• If the vision description says a feature is NOT VISIBLE, UNCLEAR, or CANNOT BE CONFIRMED, "
         f"do NOT list it as a confirmed deficiency — use confidence 'Speculative · needs user confirm' "
         f"and phrase the body as an open question, not a defect.\n"
         f"• Do NOT flag minor pavement maintenance (small cracks, surface wear, cosmetic spalling) — "
         f"only include issues that materially affect modal safety or accessibility.\n\n"
         f"Respond as JSON ONLY (no markdown fences, no commentary):\n"
-        f'{{"issues": [{{"title": "...", "body": "...", "category": "...", "confidence": "..."}}]}}'
+        f'{{"issues": [{{"title": "...", "body": "...", "category": "...", "confidence": "...", "priority": "High"|"Medium"|"Low"}}]}}'
     )
     log_token_usage("roadway_engineer_observe", prompt, max_context=120000)
     _log_prompt("roadway_engineer_observe", prompt)
@@ -190,9 +225,13 @@ def roadway_engineer_observe(vision_desc, query, cross_section=None, osm_context
                 if category not in _ISSUE_CATEGORIES:
                     category = "street_operations"
                 confidence = (item.get("confidence") or "").strip() or "Inferred"
+                priority = (item.get("priority") or "").strip().title()
+                if priority not in ("High", "Medium", "Low"):
+                    priority = "Medium"
                 issues.append({
                     "title": title, "body": body,
                     "category": category, "confidence": confidence,
+                    "priority": priority,
                 })
     except Exception as exc:
         raise RuntimeError(

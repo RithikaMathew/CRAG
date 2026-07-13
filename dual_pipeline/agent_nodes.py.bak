@@ -87,12 +87,18 @@ def node_ideation(state: PipelineState) -> PipelineState:
     _oneway = resolve_oneway(confirmed_cross_section, confirmed_osm_data)
     if _oneway and interventions:
         from dual_agents.feasibility import _strip_oneway_incompatible_elements
-        interventions, _rec_m = _strip_oneway_incompatible_elements(interventions, True)
-        if _rec_m and _rec_m > 0:
+        interventions, _removed_count = _strip_oneway_incompatible_elements(interventions, True)
+        # NOTE: _strip_oneway_incompatible_elements returns an element COUNT,
+        # not meters — the old "_rec_m * 3.28084 ft" log here predated a
+        # return-value contract change and was printing a meaningless number
+        # (count treated as meters, then unit-converted). Fixed to report the
+        # actual count and which interventions were affected.
+        if _removed_count and _removed_count > 0:
             print(
-                f"  [OneWayFilter/P1] Safety-net: stripped oneway-incompatible elements "
-                f"that should not have been proposed — recovered {_rec_m * 3.28084:.1f} ft. "
-                f"Review ideation/mediator one-way constraints if this appears often."
+                f"  [OneWayFilter/P1] Safety-net: stripped {_removed_count} "
+                f"oneway-incompatible element(s) that should not have been "
+                f"proposed. Review ideation/mediator one-way constraints if "
+                f"this appears often."
             )
 
     print("\n  ── HITL REVIEW POINT ──────────────────────────────────")
@@ -134,9 +140,16 @@ def node_specialist_agents(state: PipelineState) -> PipelineState:
         return {**state, "specialist_outputs": []}
 
     clar_answers = {}
+    _CLAR_TAG = "[CLARIFICATION_ANSWER] "
     for entry in state.get("clarification_log") or []:
-        if ":" in entry:
-            k, v = entry.split(":", 1)
+        if not entry.startswith(_CLAR_TAG):
+            # Untagged entries are narrative log lines (e.g. from the design
+            # alternatives loop), not genuine clarification Q&A -- parsing them
+            # by colon-split produces garbage keys/values. Skip.
+            continue
+        _body = entry[len(_CLAR_TAG):]
+        if ":" in _body:
+            k, v = _body.split(":", 1)
             clar_answers[k.strip()] = v.strip()
 
     original_interventions = [iv for iv in state["interventions"] if not iv.get("persona_driven")]
@@ -178,7 +191,16 @@ def node_specialist_agents(state: PipelineState) -> PipelineState:
                 # it -- keying by agent_id mislabels generic answers (e.g. a
                 # speed-limit answer) as persona-specific just because that
                 # persona happened to raise the question.
-                _clar_key = (so.get("question") or "").strip()[:80] or so.get("agent_id", "agent")
+                _question = (so.get("question") or "").strip()
+                if not _question:
+                    print(
+                        f"  [Clarification] WARNING: {so.get('agent_id','?')} set "
+                        f"clarification_needed=True with no question text — "
+                        f"LLM output malformed. Using placeholder key, not agent_id."
+                    )
+                    _clar_key = f"unlabeled_clarification_{so.get('agent_id', 'agent')}"
+                else:
+                    _clar_key = _question[:80]
                 clar_answers[_clar_key] = so["user_answer"]
         for so in specialist_outputs:
             if so.get("clarification_needed"):

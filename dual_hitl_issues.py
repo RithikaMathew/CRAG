@@ -59,12 +59,26 @@ def collect_hitl_confirmed_facts(
     correction_memory: list | None = None,
 ) -> list[str]:
     """Aggregate HITL-confirmed facts from vision blocks and correction memory."""
-    seen: set[str] = set()
+    # FIX: this used to dedupe on text.lower()[:120] — a fixed-length prefix key.
+    # correction_memory entries are frequently the same underlying text with a
+    # label prepended (e.g. "User confirmed during vision review: <text>"),
+    # which shifts the actual shared content outside a 120-char window and lets
+    # both copies survive dedup, producing duplicate/contradictory lines in the
+    # HITL exclusion block. Use containment (either direction) instead of a
+    # fixed prefix, so a labeled duplicate of an existing fact is caught
+    # regardless of label length or where in the string the overlap starts.
     facts: list[str] = []
+    def _is_duplicate(candidate: str) -> bool:
+        cand_norm = candidate.lower().strip()
+        for existing in facts:
+            exist_norm = existing.lower().strip()
+            if cand_norm == exist_norm:
+                return True
+            if len(cand_norm) > 40 and (cand_norm in exist_norm or exist_norm in cand_norm):
+                return True
+        return False
     for text in extract_hitl_exclusions(vision_desc):
-        key = text.lower()[:120]
-        if key not in seen:
-            seen.add(key)
+        if not _is_duplicate(text):
             facts.append(text)
     for entry in correction_memory or []:
         if not isinstance(entry, str):
@@ -72,9 +86,7 @@ def collect_hitl_confirmed_facts(
         text = entry.strip()
         if not text:
             continue
-        key = text.lower()[:120]
-        if key not in seen:
-            seen.add(key)
+        if not _is_duplicate(text):
             facts.append(text)
     return facts
 
@@ -105,15 +117,16 @@ def filter_gap_queries_against_hitl(
     facts = collect_hitl_confirmed_facts(vision_desc, correction_memory)
     if not facts or not queries:
         return queries
-    facts_l = " ".join(facts).lower()
-    affirmed = [
-        kw for kw in _AFFIRMED_FEATURE_KWS
-        if kw.rstrip("s") in facts_l.replace("crosswalks", "crosswalk")
-        and any(
-            w in facts_l
-            for w in ("there is", "there are", "exists", "present", "already", "confirmed")
-        )
-    ]
+    # FIX (this session): same false-positive pattern as
+    # reconcile_interventions_after_issues_review — previously re-derived its own
+    # loose, non-proximity-bound trigger-word tuple (including "confirmed") instead
+    # of reusing the shared _AFFIRM_EXISTENCE regex. Now shares it directly, so a
+    # feature is only "affirmed" when the affirmation phrase appears within 40 chars
+    # of that specific feature keyword, not anywhere in the joined facts text.
+    facts_text = " ".join(facts)
+    affirmed = {
+        m.group(2).lower().rstrip("s") for m in _AFFIRM_EXISTENCE.finditer(facts_text)
+    }
     if not affirmed:
         return queries
     kept = []
@@ -128,42 +141,11 @@ def filter_gap_queries_against_hitl(
     return kept
 
 
-def filter_forcing_questions_against_hitl(
-    questions: list[str],
-    vision_desc: str = "",
-    correction_memory: list | None = None,
-) -> list[str]:
-    """Drop forcing questions that assert absence of a HITL-confirmed feature.
-
-    Same affirmed-feature detection as filter_gap_queries_against_hitl, applied to
-    forcing-question strings so a question like "Despite the presence of a crosswalk,
-    there are no marked crosswalks visible..." is removed once the human has confirmed
-    the crosswalk exists. Purely deterministic backstop to the prompt-level HITL banner.
-    """
-    facts = collect_hitl_confirmed_facts(vision_desc, correction_memory)
-    if not facts or not questions:
-        return questions
-    facts_l = " ".join(facts).lower()
-    affirmed = [
-        kw for kw in _AFFIRMED_FEATURE_KWS
-        if kw.rstrip("s") in facts_l.replace("crosswalks", "crosswalk")
-        and any(
-            w in facts_l
-            for w in ("there is", "there are", "exists", "present", "already", "confirmed")
-        )
-    ]
-    if not affirmed:
-        return questions
-    kept = []
-    for q in questions:
-        q_l = (q or "").lower()
-        if any(kw in q_l for kw in affirmed) and _ABSENCE_GAP_PAT.search(q_l):
-            print(
-                f"  [ForcingQ] SKIPPING question contradicting HITL affirmation: {q[:80]!r}"
-            )
-            continue
-        kept.append(q)
-    return kept
+# FIX (this session): filter_forcing_questions_against_hitl deleted — dead in
+# production since STEP 1.5 forcing-questions generation (_generate_forcing_questions,
+# _build_innovation_forcing) was removed from dual_personas/generation.py earlier this
+# session. Only remaining caller was test_concerns2.py's own unit test, which is being
+# removed alongside it (see that file).
 
 
 # ── Global evidence confidence (concerns.md #4) ─────────────────────────────
@@ -252,12 +234,16 @@ def normalize_identified_issues(issues: list) -> list:
         if not title or not body:
             continue
         issue_id = (item.get("id") or f"issue-{i + 1}").strip()
+        _priority = (item.get("priority") or "Medium").strip().title()
+        if _priority not in ("High", "Medium", "Low"):
+            _priority = "Medium"
         cleaned.append({
             "id": issue_id,
             "title": title,
             "body": body,
             "category": (item.get("category") or "street_operations").strip(),
             "confidence": (item.get("confidence") or "Confirmed · HITL").strip(),
+            "priority": _priority,
         })
     return cleaned
 
@@ -339,7 +325,20 @@ def apply_identified_issue_operations(issues: list, operations: list) -> tuple[l
 
 
 def extract_vision_uncertainty_questions(vision_desc: str) -> list[str]:
-    """Surface clarifying questions when vision text is uncertain about a feature."""
+    """Surface clarifying questions when vision text is uncertain about a feature.
+
+    LONG-TERM FIX (2026-07-11): previously tried to name "the feature" via a
+    fixed keyword list (crosswalk, curb ramp, sidewalk, bike lane, marking,
+    signal, ramp) and fell back to the vague, grammatically broken "this
+    feature are present" when none matched — e.g. for speed, sightline, or
+    drainage uncertainty, which aren't infrastructure nouns at all. Vision
+    descriptions are free text and can flag uncertainty about anything; no
+    fixed vocabulary can cover that. Fix: quote the model's own uncertain
+    sentence back to the human instead of trying to extract/name a feature.
+    This is inherently general (works for any uncertainty, not just the
+    seven hardcoded types) and always grammatical, since it's the model's
+    own words rather than a template substitution.
+    """
     if not (vision_desc or "").strip():
         return []
     questions: list[str] = []
@@ -348,12 +347,7 @@ def extract_vision_uncertainty_questions(vision_desc: str) -> list[str]:
         s = sentence.strip()
         if len(s.split()) < 5 or not _UNCERTAINTY_MARKERS.search(s):
             continue
-        feature = "this feature"
-        for kw in ("crosswalk", "curb ramp", "sidewalk", "bike lane", "marking", "signal", "ramp"):
-            if kw in s.lower():
-                feature = kw + "s" if kw == "crosswalk" and "crosswalks" not in s.lower() else kw
-                break
-        q = f"The image is unclear on whether {feature} are present. Can you confirm?"
+        q = f'The vision description states: "{s}" — can you confirm this is accurate?'
         key = q.lower()
         if key not in seen:
             seen.add(key)
@@ -481,14 +475,18 @@ def reconcile_interventions_after_issues_review(
     if not interventions:
         return interventions, warnings
 
-    memory_text = " ".join(correction_memory or []).lower()
-    affirmed: set[str] = set()
-    for kw in ("crosswalk", "curb ramp", "sidewalk", "bike lane", "marking", "signal"):
-        if kw.rstrip("s") in memory_text.replace("crosswalks", "crosswalk") and any(
-            w in memory_text
-            for w in ("there is", "there are", "exists", "present", "already", "confirmed")
-        ):
-            affirmed.add(kw)
+    # FIX (this session): previously duplicated its own loose, non-proximity-bound
+    # trigger-word tuple (independent "kw in text" + "phrase in text" checks anywhere
+    # in the blob, including "confirmed" as a trigger word) — same false-positive bug
+    # already fixed in apply_user_affirmation_to_issues above. Now reuses the shared
+    # _AFFIRM_EXISTENCE regex directly instead of re-deriving a second copy: it
+    # requires the affirmation phrase within 40 chars of the specific feature
+    # keyword in a single match, so an unrelated "confirmed" elsewhere in
+    # correction_memory can no longer affirm a feature it isn't actually next to.
+    memory_text = " ".join(correction_memory or [])
+    affirmed: set[str] = {
+        m.group(2).lower().rstrip("s") for m in _AFFIRM_EXISTENCE.finditer(memory_text)
+    }
 
     _INSTALL_PAT = re.compile(
         r"\b(install|add new|provide new|construct new|build new)\b", re.I

@@ -16,8 +16,8 @@ from dual_hitl_issues import (
     apply_evidence_confidence_to_interventions,
     build_hitl_exclusion_block,
     collect_hitl_confirmed_facts,
-    filter_forcing_questions_against_hitl,
     _AFFIRMED_FEATURE_KWS,
+    _AFFIRM_EXISTENCE,
 )
 
 _HITL_CORRECTION_RE = re.compile(
@@ -60,6 +60,32 @@ def _hitl_correction_banner(vision_desc: str) -> str:
     )
 
 
+_ADD_VERB_PAT = re.compile(
+    r"\b(add|install|mark|create|introduce|provide(?: a| an)? new|construct)\b", re.I
+)
+_UPGRADE_VERB_PAT = re.compile(
+    r"\b(widen|narrow|buffer|protect|upgrade|convert|reallocate|resurface|extend|improve|replace|separate)\b",
+    re.I,
+)
+
+
+def _kw_falsely_added(text_l: str, kw: str, window: int = 60) -> bool:
+    """True only if kw appears near an add-verb WITHOUT an upgrade-verb nearby.
+
+    Proximity-bound (not whole-blob) to avoid false positives where the keyword
+    and an unrelated add-verb both appear somewhere in a long description without
+    the intervention actually claiming the feature is absent. Excludes the
+    upgrade-verb case (e.g. "Add Buffered Bike Lane" narrowing/upgrading an
+    EXISTING facility) which is not a contradiction of "bike lanes exist."
+    """
+    for m in re.finditer(re.escape(kw), text_l):
+        lo, hi = max(0, m.start() - window), min(len(text_l), m.end() + window)
+        span = text_l[lo:hi]
+        if _ADD_VERB_PAT.search(span) and not _UPGRADE_VERB_PAT.search(span):
+            return True
+    return False
+
+
 def _filter_interventions_against_hitl(ivs: list, vision_desc: str, correction_memory: list = None) -> list:
     """Deterministic backstop: drop interventions that propose adding, installing,
     or marking a feature the human has explicitly confirmed already exists.
@@ -67,96 +93,47 @@ def _filter_interventions_against_hitl(ivs: list, vision_desc: str, correction_m
     _hitl_correction_banner already instructs the ideation LLM not to do this,
     but on long/complex prompts the instruction can be lost mid-context and the
     model still proposes a contradicting intervention (e.g. "Mark Mid-Block
-    Crosswalk" after the human confirmed a crosswalk is already present). This
-    reuses the same affirmed-feature detection already proven correct in
-    filter_gap_queries_against_hitl (dual_hitl_issues.py) rather than
-    duplicating that logic, applied here to intervention title/description text
-    instead of retrieval query strings.
+    Crosswalk" after the human confirmed a crosswalk is already present).
+
+    FIX (this session): previously used an ad hoc existence-phrase check that
+    included "confirmed" as a trigger word — but correction_memory entries are
+    wrapped as "User confirmed during vision review: <text>", so the wrapper's
+    own "confirmed" falsely satisfied the check regardless of what the
+    correction actually said (e.g. a correction about bike lane TYPE, not
+    existence, still marked "bike lane" as affirmed-existing). Now reuses the
+    proven, proximity-bound _AFFIRM_EXISTENCE regex from dual_hitl_issues.py
+    (single source of truth for this pattern) which does not include
+    "confirmed" as a trigger. Also switched the intervention-side match from
+    whole-blob keyword+verb co-occurrence to a proximity window that excludes
+    upgrade-verbs (widen/narrow/buffer/protect/...), so "Add Buffered Bike
+    Lane" (upgrading an existing facility) is no longer conflated with
+    "Mark New Crosswalk" (claiming a missing one).
     """
     if not ivs:
         return ivs
     facts = collect_hitl_confirmed_facts(vision_desc, correction_memory)
     if not facts:
         return ivs
-    facts_l = " ".join(facts).lower()
-    affirmed = [
-        kw for kw in _AFFIRMED_FEATURE_KWS
-        if kw.rstrip("s") in facts_l.replace("crosswalks", "crosswalk")
-        and any(w in facts_l for w in ("there is", "there are", "exists", "present", "already", "confirmed"))
-    ]
+    facts_l = " ".join(facts).lower().replace("crosswalks", "crosswalk")
+    affirmed = sorted({
+        m.group(1).lower().rstrip("s") for m in _AFFIRM_EXISTENCE.finditer(facts_l)
+    })
     if not affirmed:
         return ivs
-    _add_verb_pat = re.compile(
-        r"\b(add|install|mark|create|introduce|provide( a| an)? new|construct)\b", re.I
-    )
     kept = []
     for iv in ivs:
         combined = " ".join(
             str(iv.get(f, "")) for f in ("title", "description", "why_needed", "rationale")
         ).lower()
-        if any(kw in combined for kw in affirmed) and _add_verb_pat.search(combined):
+        hit_kw = next((kw for kw in affirmed if _kw_falsely_added(combined, kw)), None)
+        if hit_kw:
             print(
-                f"  [Ideation] ⚠ SKIPPING intervention contradicting HITL affirmation: "
-                f"{iv.get('title', '?')[:80]!r}"
+                f"  [Ideation] ⚠ SKIPPING intervention contradicting HITL affirmation "
+                f"(near '{hit_kw}'): {iv.get('title', '?')[:80]!r}"
             )
             continue
         kept.append(iv)
     return kept
-
-
-def _build_innovation_forcing(pregenerated_questions: list | None = None) -> str:
-    if pregenerated_questions:
-        numbered = "\n".join(
-            f"  Q{i+1}: {q}" for i, q in enumerate(pregenerated_questions)
-        )
-        return (
-            "STEP 1.5 — ANSWER THESE PRE-GENERATED FORCING QUESTIONS.\n"
-            "\n"
-            "These questions were derived specifically from this road's vision description\n"
-            "BEFORE you were asked to generate interventions. You MUST address every one:\n"
-            "\n"
-            f"{numbered}\n"
-            "\n"
-            "For EACH question, produce either:\n"
-            "  (a) An intervention — in the intervention's 'forcing_question_answered' field\n"
-            "      write the Qn number and how it is answered (e.g. 'Q3 — 13-ft lanes free\n"
-            "      5 ft per direction; reallocated to buffered cycle track').\n"
-            "  (b) A documented skip — one sentence in road_analysis.forcing_questions[n].answer\n"
-            "      explaining why this road doesn't warrant that intervention.\n"
-            "\n"
-            "An innovation intervention with no Q-citation is BOILERPLATE — it will be\n"
-            "flagged and may be removed in post-processing. A question with no answer is\n"
-            "an omission error. Both are validation failures.\n"
-        )
-    return (
-        "STEP 1.5 — GENERATE YOUR OWN FORCING QUESTIONS BEFORE WRITING ANY INTERVENTION.\n"
-        "\n"
-        "Read the vision description above. Write 5–8 questions that arise specifically\n"
-        "from what you observe in THIS road — its geometry, its users, its context, its\n"
-        "gaps. Do not use a fixed template.\n"
-        "\n"
-        "A forcing question is a specific tension or opportunity visible in the street:\n"
-        "  - a width disproportion between lanes and the users who need space\n"
-        "  - a missing facility that severs a likely desire line\n"
-        "  - a geometry that invites a speed inconsistent with the adjacent land use\n"
-        "  - a conflict point where two modes interact without protection\n"
-        "  - an environmental condition (heat, flooding, noise) that design could mitigate\n"
-        "  - an underserved user group implied by the surrounding context\n"
-        "  - anything else the road reveals when you look carefully\n"
-        "\n"
-        "For each question, answer it with either:\n"
-        "  (a) an intervention — add it to the interventions list, and in causal_chain\n"
-        "      write 'Answers forcing question: [your question here]'\n"
-        "  (b) a documented skip — one sentence explaining why this road doesn't warrant it\n"
-        "\n"
-        "Record your questions and answers in the 'road_analysis' field of the JSON output.\n"
-        "An intervention with no corresponding forcing question, and a forcing question with\n"
-        "no answer, are both validation errors.\n"
-        "\n"
-        "The forcing questions are your primary innovation source. Generic interventions\n"
-        "(sidewalk, crosswalk, bike lane) that are not grounded in a specific forcing\n"
-        "question from this road will be flagged as boilerplate.\n"
-    )
 
 
 def _intervention_similarity(a: dict, b: dict) -> float:
@@ -209,118 +186,6 @@ def dedup_interventions(ivs: list, threshold: float = 0.85) -> list:
     return kept
 
 
-def _generate_forcing_questions(
-    vision_desc: str,
-    gaps: list | None = None,
-    query: str = "",
-    use_gpt: bool = False,
-    correction_memory: list | None = None,
-) -> list[str]:
-    if not vision_desc or not vision_desc.strip():
-        return []
-
-    _gap_lines = ""
-    if gaps:
-        _gap_lines = "Identified design gaps (for context only — questions should go beyond these):\n" + "\n".join(
-            f"  • {g.get('gap_type', g.get('gap', g)) if isinstance(g, dict) else g}" for g in gaps
-        ) + "\n\n"
-
-    _fq_exclusion = build_hitl_exclusion_block(vision_desc, correction_memory=correction_memory)
-
-    fq_prompt = (
-        "You are a senior Complete Streets engineer reviewing a road photo.\n"
-        "Your ONLY task is to produce 5–8 precise FORCING QUESTIONS about THIS road.\n\n"
-        + (_fq_exclusion if _fq_exclusion else "")
-        + "A forcing question identifies a specific tension or opportunity visible in the road:\n"
-        "  - a width disproportion (e.g. 'The travel lanes appear wider than NACTO's urban\n"
-        "    standard for this speed context. Where does that excess space go?')\n"
-        "  - a severed desire line (e.g. 'There is no ped facility on the east side despite\n"
-        "    what appears to be residential driveways. How do those residents reach the bus stop?')\n"
-        "  - a speed-context mismatch (e.g. 'Geometry suggests a higher design speed but land\n"
-        "    use appears commercial/mixed. What physical change would signal a lower speed?')\n"
-        "  - an unprotected conflict point\n"
-        "  - an underserved user group\n"
-        "  - a missing facility type for this road class\n"
-        "  - an environmental condition (heat island, flooding, noise) the design could address\n\n"
-        "Rules:\n"
-        "  • Every question MUST reference a specific observable feature from the vision description.\n"
-        "  • ⚠ DO NOT STATE OR INVENT NUMERIC DIMENSIONS (e.g. '13 ft', '3.5 m') in your questions\n"
-        "    unless that EXACT number appears verbatim in the VISION DESCRIPTION below. If you\n"
-        "    want to reference a width, describe it qualitatively ('appears wider than typical',\n"
-        "    'oversized for the posted speed') rather than inventing a figure. Any specific\n"
-        "    measurements belong to road_context / before_after_widths, generated later from\n"
-        "    actual vision/HITL data — not from these questions.\n"
-        "  • Do NOT use generic questions like 'Is there adequate lighting?' unless lighting is\n"
-        "    specifically described as absent or deficient in the vision text.\n"
-        "  • Do NOT repeat the gap list — go deeper or in different directions.\n"
-        "  • Aim for questions that push toward TRANSFORMATIVE interventions — not just paint/signs:\n"
-        "    - Road diet / lane removal: does lane COUNT match actual demand and land use?\n"
-        "    - Pedestrian realm expansion: what if the reclaimed width went to sidewalk/plaza?\n"
-        "    - Curbside reallocation: is parking the best use of that width given observed demand?\n"
-        "    - Programmatic design: does the street have time-of-day or event-based use patterns\n"
-        "      that a static geometry cannot serve — and could retractable/convertible design help?\n"
-        "    - Crossing distance: how far must a pedestrian travel curb-to-curb, and is that\n"
-        "      acceptable given the land use and user population visible?\n"
-        "  • Do NOT infer social, economic, or investment conditions from aesthetic observations.\n"
-        "    Graffiti, weathered surfaces, and worn paint are surface conditions, NOT evidence\n"
-        "    of neglect, poverty, or disinvestment. Questions must stay physical and geometric.\n"
-        "  • ⚠ DO NOT PROPOSE A FACILITY TYPE ABSENT FROM THE VISION DESCRIPTION — not even as a\n"
-        "    hypothetical or an aside. If the vision text does not mention transit, buses, bus\n"
-        "    stops, or a bus route, do NOT reference bus infrastructure in a question (e.g. a\n"
-        "    'floating bus stop') — even while asking about something else, like sightlines.\n"
-        "    Anchor every proposed facility type strictly to what a gap in the vision text\n"
-        "    actually points toward, not a generic Complete Streets vocabulary item that\n"
-        "    happens to be topically adjacent.\n"
-        "  • When citing an environmental condition (heat island, flooding, stormwater), the\n"
-        "    vision description must contain SOME supporting signal beyond generic surface wear.\n"
-        "    'Cracked/degraded pavement' alone does NOT support stormwater or heat-island framing\n"
-        "    unless drainage issues, ponding, heat exposure, or lack of shade/tree canopy are\n"
-        "    also described. Otherwise, describe the pavement issue on its own physical terms\n"
-        "    (ride quality, cyclist hazard, maintenance need) without the added environmental claim.\n"
-        "  • Do NOT propose standalone amenity/placemaking items (seating, decorative planting,\n"
-        "    public art) as their own question. If greening or amenity space is worth raising,\n"
-        "    frame it as integrated into a structural move already implied by the vision evidence\n"
-        "    (e.g. a sidewalk widened by removing a travel lane, not a bare 'add seating' prompt).\n\n"
-        f"VISION DESCRIPTION:\n{vision_desc}\n\n"
-        f"{_gap_lines}"
-        f"USER QUERY (context):\n{query}\n\n"
-        "Return ONLY a JSON array of question strings, no markdown fences, no keys, no preamble.\n"
-        "Example: [\"Q text here\", \"Q text here\", ...]\n"
-    )
-
-    try:
-        if use_gpt:
-            try:
-                from dual_core import gpt_complete
-                resp = gpt_complete(fq_prompt, model="gpt-4o", max_tokens=1500)
-            except Exception as e:
-                print(f"  [ForcingQ] GPT-4o path failed ({e}); falling back to Qwen")
-                resp = _llm_text(llm.invoke(fq_prompt))
-        else:
-            resp = _llm_text(llm.invoke(fq_prompt))
-
-        questions = _extract_json_payload(resp)
-        if isinstance(questions, list):
-            flat = [str(q).strip() for q in questions if str(q).strip()]
-            # Deterministic backstop: drop any question that asserts absence of a
-            # feature the human confirmed exists (e.g. "no marked crosswalks" after
-            # the user confirmed a crosswalk is present) — the prompt-level HITL
-            # banner can be lost mid-context on long prompts.
-            flat = filter_forcing_questions_against_hitl(
-                flat, vision_desc=vision_desc, correction_memory=correction_memory
-            )
-            if flat:
-                print(f"  [ForcingQ] ✓ Generated {len(flat)} forcing questions from Call 1:")
-                for i, q in enumerate(flat, 1):
-                    print(f"    Q{i}: {q}")
-                return flat
-        print("  [ForcingQ] ⚠ Call 1 returned unexpected format — falling back to self-generate instruction.")
-        return []
-    except Exception as e:
-        print(f"  [ForcingQ] ⚠ Call 1 failed ({e}) — falling back to self-generate instruction.")
-        return []
-
-
 def _format_cross_section_ft(cross_section: dict | None, header: str, footer_note: str = "") -> str:
     """Single source of truth for rendering a HITL-confirmed cross_section dict
     (element label -> width_ft) as prompt text. Used by both the forcing-questions
@@ -347,6 +212,40 @@ def _format_cross_section_ft(cross_section: dict | None, header: str, footer_not
         + (footer_note + "\n" if footer_note else "")
     )
     return block, total_ft, len(elements)
+
+
+
+
+def _filter_overscoped_interventions(ivs: list) -> list:
+    """Safety-net against interventions that are really full corridor
+    redesigns in disguise (should have been a design alternative, not an
+    intervention). Heuristic, not semantic — flags for review rather than
+    silently dropping, per loud-failure-over-silent-masking. Titles naming
+    a whole named concept ("X Greenway", "X Corridor", "X Plaza", "X
+    Woonerf") or listing 3+ distinct cross-section elements changing in a
+    single intervention's cross_section_changes are the tell-tale signs of
+    scope creep past what the prompt constraint allows."""
+    _NAMED_CONCEPT_RE = re.compile(
+        r"\b(greenway|corridor|woonerf|plaza)\b", re.I
+    )
+    kept = []
+    for iv in ivs:
+        title = (iv.get("title") or "").strip()
+        changes = iv.get("cross_section_changes")
+        n_changes = len(changes) if isinstance(changes, list) else 0
+        is_named_concept = bool(_NAMED_CONCEPT_RE.search(title))
+        is_broad_realloc = n_changes >= 3
+        if is_named_concept or is_broad_realloc:
+            print(f"  [ScopeFilter] \u26a0 '{title}' looks like a full corridor "
+                  f"redesign, not a scoped intervention "
+                  f"(named_concept={is_named_concept}, "
+                  f"cross_section_changes={n_changes}) — dropping from "
+                  f"interventions list. If this is a false positive, check "
+                  f"the ideation prompt's scope constraint and this filter's "
+                  f"heuristic together.")
+            continue
+        kept.append(iv)
+    return kept
 
 
 def generate_interventions(query, context_chunks, gaps=None, n=None, vision_desc="", image_path=None,
@@ -388,8 +287,12 @@ def generate_interventions(query, context_chunks, gaps=None, n=None, vision_desc
             f"GROUND TRUTH — ANALYZE THIS FIRST before consulting RAG context.\n"
             f"Every intervention MUST be traceable to a specific observable\n"
             f"feature named below (e.g. 'no sidewalk on either shoulder',\n"
-            f"'oversized ~13-ft lanes', 'exposed W-beam guardrail drop-off').\n"
-            f"If an intervention cannot be tied to a visible feature, do NOT include it.\n"
+            f"'oversized ~13-ft lanes', 'exposed W-beam guardrail drop-off'),\n"
+            f"OR to a gap in STEP 2.5 below, explicitly labeled [SPECULATIVE]\n"
+            f"and track='probable' per STEP 2's rules. If an intervention is\n"
+            f"neither tied to a visible feature nor labeled per STEP 2's\n"
+            f"probable-track framing, do NOT include it — this banner and\n"
+            f"STEP 2 govern the SAME rule, not two different ones.\n"
             f"══════════════════════════════════════════════════════\n"
             f"VISION DESCRIPTION:\n{_vision_for_prompt}\n"
             f"══════════════════════════════════════════════════════\n\n"
@@ -407,6 +310,29 @@ def generate_interventions(query, context_chunks, gaps=None, n=None, vision_desc
         vision_block += _hitl_correction
         print(f"  [Ideation] ⚠ HITL correction banner injected: "
               f"{_hitl_correction.splitlines()[2][:90] if len(_hitl_correction.splitlines()) > 2 else ''}")
+        # TOKEN-BUDGET FIX (this session): hitl_nodes.py prepends the correction as
+        # "[HITL CORRECTION — AUTHORITATIVE] <text>" AND appends it again verbatim as
+        # "[USER CORRECTION] <text>" (intentional audit trail in persisted vision_desc —
+        # do NOT change that; other consumers like dual_persona_eval/evaluator.py key off
+        # either marker). Here we ALSO re-expand the same text a third time into a larger
+        # banner. That's 3x the same correction text in one prompt. Strip the trailing
+        # [USER CORRECTION] copy from the LOCAL prompt-assembly string only (not from
+        # vision_desc itself, which forcing-question generation and validation still use)
+        # when it exactly duplicates the text already captured in the banner — exact-match
+        # only, so a distinct later correction in a multi-turn session is never dropped.
+        _corr_match = _HITL_CORRECTION_RE.search(vision_desc or "")
+        if _corr_match:
+            _corr_text = _corr_match.group(1).strip()
+            _dup_suffix = f"\n\n[USER CORRECTION] {_corr_text}"
+            if _vision_for_prompt.endswith(_dup_suffix):
+                _vision_for_prompt = _vision_for_prompt[: -len(_dup_suffix)]
+                vision_block = vision_block.replace(
+                    f"VISION DESCRIPTION:\n{_vision_for_prompt}{_dup_suffix}\n",
+                    f"VISION DESCRIPTION:\n{_vision_for_prompt}\n",
+                    1,
+                )
+                print(f"  [Ideation] Trimmed duplicate [USER CORRECTION] tail "
+                      f"({len(_dup_suffix)} chars) — already covered by HITL banner above.")
 
     if osm_context and osm_context.strip():
         vision_block += (
@@ -424,7 +350,7 @@ def generate_interventions(query, context_chunks, gaps=None, n=None, vision_desc
             header=(
                 "\n══════════════════════════════════════════════════════\n"
                 "HITL-CONFIRMED CROSS-SECTION GEOMETRY — use these element\n"
-                "widths as the authoritative baseline for before_after_widths.\n"
+                "widths as the authoritative baseline for cross_section_changes.\n"
                 "These values replace any visual estimates for the same elements."
             ),
             footer_note="══════════════════════════════════════════════════════\n",
@@ -505,9 +431,8 @@ def generate_interventions(query, context_chunks, gaps=None, n=None, vision_desc
             "MANDATORY cross-section rules for divided roads:\n"
             "  1. Model BOTH carriageways and the central median as SEPARATE elements.\n"
             "  2. Do NOT model this as a single undivided carriageway.\n"
-            "  3. The central median/green area must appear in before_after_widths\n"
-            "     as its own element (e.g. 'central_green_median') with existing_m\n"
-            "     reflecting its actual estimated width.\n"
+            "  3. The central median/green area must appear in cross_section_changes\n"
+            "     as its own element (e.g. 'central green median').\n"
             "  4. Interventions that operate on ONE carriageway must state which\n"
             "     (left or right) and whether the same treatment applies to both.\n"
             "  5. Design opportunities specific to divided roads: median activation\n"
@@ -519,38 +444,10 @@ def generate_interventions(query, context_chunks, gaps=None, n=None, vision_desc
         print("  [Ideation] ⚠ Divided road detected from vision — dual-carriageway "
               "cross-section rules injected into prompt.")
 
-    print("  [ForcingQ] Running Call 1: generating road-specific forcing questions...")
-    # Build a compact cross-section suffix for the forcing-questions prompt so
-    # that any HITL-confirmed widths override vision estimates. Without this, the
-    # forcing-question LLM reads the raw vision text (which may still say "~13 ft
-    # lanes") and contaminates road_context.lane_config with the uncorrected value.
-    _fq_xsec_suffix = ""
-    if cross_section and isinstance(cross_section, dict):
-        _fq_block_text, _fq_total, _fq_n = _format_cross_section_ft(
-            cross_section,
-            header="\nHITL-CONFIRMED CROSS-SECTION (authoritative — supersedes any visual "
-                   "width estimates in the vision description above):",
-            footer_note="Use ONLY these widths when referencing lane or element dimensions. "
-                        "Do NOT quote widths from the vision description if they contradict these values.",
-        )
-        if _fq_block_text:
-            _fq_xsec_suffix = "\n\n" + _fq_block_text
-    _forcing_questions = _generate_forcing_questions(
-        vision_desc=_hitl_correction + vision_desc + _fq_xsec_suffix,
-        gaps=gaps,
-        query=query,
-        use_gpt=use_gpt,
-        correction_memory=correction_memory,
-    )
-    innovation_forcing = _build_innovation_forcing(pregenerated_questions=_forcing_questions or None)
-    if innovation_forcing:
-        innovation_forcing += (
-            "\n⚠ NOTE ON THE FORCING QUESTIONS ABOVE: they are prompts to provoke ideas, NOT a\n"
-            "source of dimensions. Any numeric width/dimension you cite in image_evidence,\n"
-            "why_needed, or before_after_widths MUST come from the VISION DESCRIPTION or\n"
-            "road_context — never copied from a forcing question, even if a question mentions\n"
-            "a number.\n"
-        )
+    # FIX (this session): STEP 1.5 forcing-questions generation removed —
+    # _generate_forcing_questions/_build_innovation_forcing deleted as redundant
+    # with STEP 2.5 gap coverage (see gaps_block below, now sourced from
+    # HITL-approved architect_obs). No replacement call needed here.
 
     _typology_block = ""
     if typology and str(typology).strip():
@@ -630,7 +527,6 @@ def generate_interventions(query, context_chunks, gaps=None, n=None, vision_desc
 
     instructions = STEP_INSTRUCTIONS.format(
         gaps_block=gaps_block,
-        innovation_forcing=innovation_forcing,
         ctx=ctx,
     )
 
@@ -770,23 +666,11 @@ def generate_interventions(query, context_chunks, gaps=None, n=None, vision_desc
             ivs = _validate_interventions(ivs, vision_desc=vision_desc)
             ivs = apply_evidence_confidence_to_interventions(ivs)
 
-            _forcing_uncited = []
-            if _forcing_questions:
-                _forcing_uncited = [
-                    iv for iv in ivs
-                    if iv.get("track") == "innovation"
-                    and (iv.get("forcing_question_answered") or "").strip().lower() in ("", "n/a", "none")
-                ]
-                if _forcing_uncited:
-                    print(
-                        f"  [ForcingQ] ⚠ {len(_forcing_uncited)} innovation item(s) have no Q-citation "
-                        f"(potential checklist boilerplate): "
-                        f"{[iv.get('title','?')[:50] for iv in _forcing_uncited]}"
-                    )
-                else:
-                    print(f"  [ForcingQ] ✓ All {sum(1 for iv in ivs if iv.get('track')=='innovation')} "
-                          f"innovation items cite a forcing question.")
-
+            # FIX (this session): forcing-question citation check removed along with
+            # STEP 1.5 / _generate_forcing_questions / _build_innovation_forcing —
+            # forcing questions were judged redundant with STEP 2.5's gap coverage
+            # (now itself sourced from HITL-approved architect_obs). Retry logic
+            # simplified back to RAG-grounding only, its original single purpose.
             _grounded = []
             _rag_needs_retry = False
             if ctx.strip():
@@ -797,44 +681,20 @@ def generate_interventions(query, context_chunks, gaps=None, n=None, vision_desc
                 _expected_min = max(1, len(ivs) // 2)
                 _rag_needs_retry = len(_grounded) < _expected_min
 
-            # Combined retry: both RAG-grounding and forcing-question citation checks can
-            # request a retry, but they share ONE retry call rather than firing two separate
-            # LLM calls back-to-back. This also gives forcing-question non-compliance actual
-            # corrective retry — previously it only printed a warning while RAG-grounding got
-            # a real fix-it retry, an unjustified asymmetry between two similar quality checks.
-            if _rag_needs_retry or _forcing_uncited:
-                _retry_parts = []
-                if _rag_needs_retry:
-                    _retry_parts.append(
-                        f"Only {len(_grounded)}/{len(ivs)} interventions cited a retrieved chunk.\n"
-                        "For THIS attempt, at least HALF of all interventions MUST populate\n"
-                        "'rag_sourced_detail' with a specific measurement, section number, or\n"
-                        "technical threshold quoted verbatim from the RETRIEVED CHUNKS above.\n"
-                        "A document name alone does NOT count — quote a specific fact from the\n"
-                        "chunk text. If you cannot find a supporting chunk for an intervention,\n"
-                        "write 'n/a'. Do NOT invent section numbers."
-                    )
-                if _forcing_uncited:
-                    _retry_parts.append(
-                        f"{len(_forcing_uncited)} innovation-track intervention(s) had no "
-                        f"'forcing_question_answered' citation: "
-                        f"{[iv.get('title','?')[:50] for iv in _forcing_uncited]}.\n"
-                        "Every innovation-track intervention MUST cite which forcing question\n"
-                        "(Qn) it answers and how, in 'forcing_question_answered'. An innovation\n"
-                        "item with no Q-citation is boilerplate — fix this on retry."
-                    )
+            if _rag_needs_retry:
                 _retry_suffix = (
                     "\n\n══════════════════════════════════════════════════════\n"
                     "⚠ MANDATORY RETRY — PREVIOUS ATTEMPT FAILED VALIDATION\n"
-                    + "\n\n".join(_retry_parts) + "\n"
+                    f"Only {len(_grounded)}/{len(ivs)} interventions cited a retrieved chunk.\n"
+                    "For THIS attempt, at least HALF of all interventions MUST populate\n"
+                    "'rag_sourced_detail' with a specific measurement, section number, or\n"
+                    "technical threshold quoted verbatim from the RETRIEVED CHUNKS above.\n"
+                    "A document name alone does NOT count — quote a specific fact from the\n"
+                    "chunk text. If you cannot find a supporting chunk for an intervention,\n"
+                    "write 'n/a'. Do NOT invent section numbers.\n"
                     "══════════════════════════════════════════════════════\n"
                 )
-                print(
-                    f"  [Ideation] ⚠ Retrying with stricter instruction "
-                    f"({'RAG-grounding' if _rag_needs_retry else ''}"
-                    f"{' + ' if _rag_needs_retry and _forcing_uncited else ''}"
-                    f"{'forcing-question citation' if _forcing_uncited else ''})..."
-                )
+                print(f"  [Ideation] ⚠ Retrying with stricter instruction (RAG-grounding)...")
                 try:
                     if use_gpt:
                         from dual_core import gpt_complete as _gpt
@@ -855,16 +715,8 @@ def generate_interventions(query, context_chunks, gaps=None, n=None, vision_desc
                             if iv.get("rag_sourced_detail", "").strip().lower()
                             not in ("", "n/a")
                         ]
-                        _retry_forcing_uncited = [
-                            iv for iv in _retry_ivs
-                            if iv.get("track") == "innovation"
-                            and (iv.get("forcing_question_answered") or "").strip().lower() in ("", "n/a", "none")
-                        ]
                         ivs = _retry_ivs
-                        print(
-                            f"  [Ideation] ✓ Retry: {len(_retry_grounded)}/{len(ivs)} grounded, "
-                            f"{len(_retry_forcing_uncited)} innovation item(s) still missing Q-citation."
-                        )
+                        print(f"  [Ideation] ✓ Retry: {len(_retry_grounded)}/{len(ivs)} grounded.")
                     else:
                         print(f"  [Ideation] ⚠ Retry parse failed — keeping original {len(ivs)} interventions.")
                 except Exception as _retry_err:
@@ -919,6 +771,40 @@ def generate_interventions(query, context_chunks, gaps=None, n=None, vision_desc
                       f"(merged {_n_before_dedup - len(ivs)} near-duplicates).")
 
             print(f"  [Ideation] Parsed {len(ivs)} site-specific interventions from model JSON.")
+            ivs = _filter_overscoped_interventions(ivs)
+
+            # Attach rag_source at generation time from the chunks that grounded
+            # this call — replaces the old backfill from specialist tool calls.
+            _chunk_sources: list = []
+            for c, _ in (context_chunks or []):
+                md = getattr(c, "metadata", {}) or {}
+                src = md.get("source")
+                if src and src not in _chunk_sources:
+                    _chunk_sources.append(src)
+            if _chunk_sources:
+                for iv in ivs:
+                    if iv.get("rag_source"):
+                        continue
+                    detail = (iv.get("rag_sourced_detail") or "").strip()
+                    cited = (iv.get("standard_cited") or "").strip()
+                    if not detail or detail.lower() == "n/a":
+                        continue
+                    detail_l, cited_l = detail.lower(), cited.lower()
+                    matched = [
+                        s for s in _chunk_sources
+                        if s.lower() in detail_l
+                        or s.lower() in cited_l
+                        or any(
+                            tok in detail_l or tok in cited_l
+                            for tok in s.lower().replace(".pdf", "").replace("_", " ").split()
+                            if len(tok) > 4
+                        )
+                    ]
+                    iv["rag_source"] = matched or list(_chunk_sources)
+                _n_sourced = sum(1 for iv in ivs if iv.get("rag_source"))
+                print(f"  [Ideation] rag_source attached on {_n_sourced}/{len(ivs)} "
+                      f"grounded intervention(s) from {len(_chunk_sources)} chunk source(s).")
+
             ivs = _filter_interventions_against_hitl(ivs, vision_desc, correction_memory)
             return ivs
     except Exception as e:

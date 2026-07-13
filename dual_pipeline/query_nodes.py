@@ -13,7 +13,7 @@ from .state import (
 )
 from .vision_nodes import _normalize_image_inputs
 from dual_core import query_rewriter, full_crag_retrieve, llm, log_token_usage
-from dual_agents import intersection_present_in_vision, route_specialist_agents, run_specialists_parallel
+from dual_agents import intersection_present_in_vision
 from prompt_logger import _log_prompt
 from dual_directionality import resolve_oneway
 
@@ -230,13 +230,13 @@ def verify_intervention_citations(interventions, base_chunks, vision_desc=""):
 
 def node_router(state: PipelineState) -> PipelineState:
     print("\n[NODE] router")
-    # Use confirmed_state snapshot (concerns.md fix)
-    vision_desc = get_confirmed_vision(state) or ""
-    typology = state.get("typology", "") or "UNDETERMINED"
-    ix_present = intersection_present_in_vision(vision_desc)
-    router_result = route_specialist_agents(typology, vision_desc, intersection_present=ix_present)
+    # Specialist agents removed (fix.md) — router no longer selects agents.
+    # Keep the node/edge so graph topology stays stable; emit an empty result.
+    _ = intersection_present_in_vision(get_confirmed_vision(state) or "")
+    router_result = {"agents": [], "fallback_used": False, "specialists_removed": True}
     run_log = dict(state.get("run_log") or {})
-    run_log["router_fallback_used"] = router_result.get("fallback_used", False)
+    run_log["router_fallback_used"] = False
+    run_log["specialists_removed"] = True
     return {**state, "router_result": router_result, "run_log": run_log}
 
 

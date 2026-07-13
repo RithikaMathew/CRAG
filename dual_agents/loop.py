@@ -1,6 +1,5 @@
 import os
 import re
-import copy
 from typing import Tuple, List, Dict, Any
 
 from .expert import run_expert_critique
@@ -11,14 +10,11 @@ from .mediator import (
     _cross_section_signature,
 )
 from .design_space import run_design_space_exploration
-from .meta import AGENT_TO_PERSONA
-from persona_relevance import is_persona_agent
 from dual_directionality import resolve_oneway
 from .feasibility import (
     _alternative_from_interventions,
     _strip_oneway_incompatible_elements,
     _clamp_normalize_and_check_feasibility,
-    _revalidate_specialists_for_alternative,
     _MEDIAN_REFUGE_PATTERN,
 )
 
@@ -94,14 +90,18 @@ def _policy_fingerprint(alt: dict) -> tuple:
 
 def _init_loop_variables(
     interventions: list,
-    specialist_outputs: list,
     cross_section: dict,
     osm_data: dict,
     state_dot: str,
     typology: str = "",
     hitl_lane_count: int = None,
 ) -> Tuple[list, float, bool, str, str, dict]:
-    active_ivs = [iv for iv in interventions if not iv.get("persona_driven")]
+    # "persona_driven" filter removed (this session) — confirmed dead via
+    # repo-wide grep: no code anywhere sets this key on an intervention
+    # (specialist agents, which may have once set it, are removed). The
+    # filter always kept every intervention; removing it for honesty, not
+    # behavior change.
+    active_ivs = list(interventions)
     _xsec_elements = (cross_section or {}).get("elements", [])
     _row_ft = (
         (cross_section or {}).get("confirmed_row_ft")
@@ -204,37 +204,19 @@ def _init_loop_variables(
                 f"element(s) from baseline interventions."
             )
 
-    primary_agents = [
-        so for so in specialist_outputs
-        if so.get("relevance") == "primary" and so.get("agent_id") in AGENT_TO_PERSONA
-    ]
-
-    # Aggregate RAG sources surfaced by primary specialist agents (populated by
-    # dual_agents/specialist.py's tool-execution loop — so["rag_sources"]).
-    # There's no per-intervention join key back to a specific specialist agent
-    # in this schema (interventions and specialist_outputs are independent
-    # lists), so the aggregate source set is attached to every active_iv as a
-    # "grounded-by" citation rather than fabricating a precise per-intervention
-    # mapping that the data doesn't support. This is what makes
-    # _summarize_specialist_recommendations' iv.get("rag_source") check
-    # (gemini_loop.py) actually fire instead of silently finding nothing.
-    _agg_rag_sources: list = []
-    for _so in primary_agents:
-        for _src in (_so.get("rag_sources") or []):
-            if _src not in _agg_rag_sources:
-                _agg_rag_sources.append(_src)
-    if _agg_rag_sources:
-        for _iv in active_ivs:
-            if not _iv.get("rag_source"):
-                _iv["rag_source"] = _agg_rag_sources
-
+    # Emphasis from interventions/issues directly — no specialist layer.
+    # rag_source is attached at generate_interventions time.
+    _dim_labels = []
+    for iv in active_ivs[:3]:
+        label = (iv.get("design_dimension") or iv.get("title") or "").strip()
+        if label and label not in _dim_labels:
+            _dim_labels.append(label)
     emphasis = (
-        "Balances primary stakeholder needs: "
-        + ", ".join(AGENT_TO_PERSONA.get(so.get("agent_id", ""), so.get("agent_id", ""))
-                    for so in primary_agents[:3])
-        or "Initial alternative seeded from validated issues and RAG evidence"
+        ("Addresses: " + ", ".join(_dim_labels))
+        if _dim_labels
+        else "Initial alternative seeded from validated issues and RAG evidence"
     )
-    tradeoffs = "May not resolve all specialist objections — expected for Option A."
+    tradeoffs = "May not resolve every corridor issue — expected for Option A."
     option_a = _alternative_from_interventions(
         "Compliance-First Safety Package",
         emphasis,
@@ -250,466 +232,9 @@ def _init_loop_variables(
     return active_ivs, _row_ft, _oneway, _dot, _xsec_context, option_a
 
 
-def run_design_alternatives_loop(
-    interventions: list,
-    specialist_outputs: list,
-    vision_desc: str = "",
-    typology: str = "",
-    query: str = "",
-    clarification_answers: dict = None,
-    max_options: int = 5,
-    cross_section: dict = None,
-    osm_data: dict = None,
-    state_dot: str = "",
-    persona_eval_fn=None,
-    osm_context: str = "",
-    design_space: dict = None,
-    correction_memory: list = None,
-    hitl_lane_count: int = None,
-) -> tuple:
-    log_lines = []
-    active_ivs, _row_ft, _oneway, _dot, _xsec_context, option_a = _init_loop_variables(
-        interventions, specialist_outputs, cross_section, osm_data, state_dot,
-        typology=typology, hitl_lane_count=hitl_lane_count,
-    )
-
-    _num_concepts = min(max_options, int(os.environ.get("DESIGN_SPACE_CONCEPTS", "5")))
-    if design_space is None:
-        print("  [DesignSpace] Running design-space exploration before alternatives...")
-        design_space = run_design_space_exploration(
-            vision_desc=vision_desc,
-            query=query,
-            cross_section=cross_section,
-            osm_context=osm_context,
-            specialist_outputs=specialist_outputs,
-            row_ft=_row_ft,
-            oneway=_oneway,
-            num_concepts=_num_concepts,
-        )
-    _concepts = design_space.get("concepts") or []
-    _concept_names = [c.get("name") for c in _concepts if c.get("name")]
-    _philosophy_names = _concept_names or [
-        "Pedestrian District",
-        "Protected Bike Corridor",
-        "Transit-Priority Reallocation",
-        "Balanced Mobility",
-        "Low-Cost Quick-Build",
-    ]
-
-    _used_concept_indices: set = set()
-
-    # Concrete structural requirement per axis when it is the HIGH priority for
-    # a concept. Without this, only vehicle_throughput/pedestrian_realm had a
-    # hard requirement and every other axis (transit, bicycle_network,
-    # loading_access) got only the generic "MUST maximize" line — which the
-    # LLM was observed to ignore, defaulting to a lane-reduction move regardless
-    # of which axis was actually High (confirmed via _policy_fingerprint
-    # collisions: alternatives named "Transit Priority..." repeatedly produced
-    # has_transit=False). Keyed by axis name so adding a new axis in
-    # design_space.py only needs an entry here, not a prompt rewrite.
-    _AXIS_HIGH_REQUIREMENT = {
-        "vehicle_throughput": (
-            "If 'vehicle_throughput' is LOW, remove a travel lane — this axis is "
-            "satisfied by lane count, not lane width."
-        ),
-        "pedestrian_realm": (
-            "If 'pedestrian_realm' is HIGH, widen sidewalks to \u226520ft (combined "
-            "sidewalk + furnishing/tree zone)."
-        ),
-        "transit": (
-            "If 'transit' is HIGH, the cross_section MUST include a dedicated "
-            "bus/HOV/transit-priority element (label containing 'bus', 'hov', or "
-            "'transit') at \u22653.5m (11.5ft) width — a transit-themed name or "
-            "rationale with no such element in cross_section does NOT satisfy "
-            "this axis."
-        ),
-        "bicycle_network": (
-            "If 'bicycle_network' is HIGH, the cross_section MUST include a "
-            "protected bike/cycle element (label containing 'bike' or 'cycle') "
-            "at \u22651.8m (6ft) width, not merely a painted lane."
-        ),
-        "loading_access": (
-            "If 'loading_access' is HIGH, the cross_section MUST include a "
-            "dedicated loading/curbside-access element (label containing "
-            "'loading', 'curbside', or 'access') distinct from general parking."
-        ),
-    }
-
-    def _concept_context(idx: int) -> str:
-        if not _concepts:
-            return ""
-        # Pick the next unused concept to ensure each alternative gets a distinct policy
-        _available = [i for i in range(len(_concepts)) if i not in _used_concept_indices]
-        concept_idx = _available[0] if _available else (idx % len(_concepts))
-        _used_concept_indices.add(concept_idx)
-        concept = _concepts[concept_idx]
-        prio_lines = ", ".join(
-            f"{k}={v}" for k, v in (concept.get("priorities") or {}).items()
-        )
-        highs = [k for k, v in (concept.get("priorities") or {}).items() if v == "High"]
-        lows = [k for k, v in (concept.get("priorities") or {}).items() if v == "Low"]
-        _high_requirements = "\n".join(
-            f"  • {_AXIS_HIGH_REQUIREMENT[k]}" for k in highs if k in _AXIS_HIGH_REQUIREMENT
-        )
-        _low_requirements = "\n".join(
-            f"  • If '{k}' is LOW, this concept does NOT need that axis's structural "
-            f"element at all — omit or minimize it rather than including a token amount."
-            for k in lows
-        )
-        return (
-            f"\n\nDESIGN SPACE CONCEPT (mandatory policy position for this alternative):\n"
-            f"  Name: {concept.get('name', '?')}\n"
-            f"  Objective priorities: {prio_lines}\n"
-            f"  Rationale: {concept.get('rationale', '')}\n"
-            f"  HIGH priority axes (MUST maximize in cross-section): {', '.join(highs) or 'none'}\n"
-            f"  LOW priority axes (MUST minimize or remove): {', '.join(lows) or 'none'}\n"
-            f"Your cross-section MUST maximize the High-priority axes and minimize the Low-priority "
-            f"axes — not a generic 'add bike lanes and narrow lanes' tweak, and not whatever "
-            f"structural move (e.g. lane reduction) you would default to regardless of which "
-            f"axis is actually High. Concrete per-axis requirements for THIS concept:\n"
-            f"{_high_requirements or '  (no axis-specific requirement for this concept)'}\n"
-            f"{_low_requirements}\n"
-            f"A concept named after an axis (e.g. 'Transit Priority') with no corresponding "
-            f"structural element in cross_section is INVALID — the name must match the geometry.\n"
-        )
-
-    alternatives = [option_a]
-    log_lines.append("Option A created from specialist consensus (internal ideation package).")
-    current = option_a
-
-    resolved_attacks_history: list = []
-    _recent_attack_sets: list = []
-
-    _HARD_CEILING = max(max_options, int(os.environ.get("MAX_ALTERNATIVES", "8")))
-    _MAX_CONSEC_INFEASIBLE = 6
-    idx = 0
-    converged = False
-    _consec_infeasible = 0
-    persona_evals_history: list = []
-
-    while idx < _HARD_CEILING:
-        persona_evals: dict = {}
-        if persona_eval_fn is not None:
-            try:
-                persona_evals = persona_eval_fn(current) or {}
-                current["persona_evaluations"] = persona_evals
-                log_lines.append(
-                    f"Persona eval on {current.get('name')}: "
-                    f"{len(persona_evals)} persona(s) evaluated."
-                )
-            except Exception as _pe:
-                log_lines.append(f"Persona eval failed on {current.get('name')}: {_pe}")
-
-        if persona_evals:
-            persona_evals_history.append({
-                "round": idx,
-                "alternative": current.get("name"),
-                "evals": persona_evals,
-            })
-
-        _prior_attacks = list(current.get("skeptic_attacks_on_this") or [])
-
-        # Skip the skeptic LLM call on the final iteration — its output cannot
-        # produce another alternative, so the call cost is pure waste.
-        if idx == _HARD_CEILING - 1:
-            log_lines.append(
-                f"ExpertCritique skipped on {current.get('name')}: "
-                f"final iteration (idx={idx}, ceiling={_HARD_CEILING})."
-            )
-            print(f"  [ExpertCritique] Skipping final-iteration skeptic call "
-                  f"(idx={idx}, ceiling={_HARD_CEILING}) — no further alternatives possible.")
-            current["skeptic_attacks_on_this"] = []
-            converged = True
-            break
-
-        skeptic = run_expert_critique(
-            current, specialist_outputs, persona_evals=persona_evals,
-            persona_evals_history=persona_evals_history,
-            resolved_attacks_history=resolved_attacks_history,
-            prior_round_attacks=_prior_attacks,
-            oneway=_oneway,
-            row_ft=_row_ft,
-        )
-        attacks = skeptic.get("attacks") or []
-        current["skeptic_attacks_on_this"] = attacks
-        _unresolved_count = len(skeptic.get("unresolved_from_history") or [])
-        log_lines.append(
-            f"ExpertCritique on {current.get('name')}: satisfied={skeptic.get('satisfied')} "
-            f"attacks={len(attacks)} (unresolved-from-history={_unresolved_count})"
-        )
-
-        _attack_words = frozenset(" ".join(attacks).lower().split())
-        _recent_attack_sets.append(_attack_words)
-        if len(_recent_attack_sets) > 4:
-            _recent_attack_sets = _recent_attack_sets[-4:]
-        if len(_recent_attack_sets) >= 4:
-            _jaccards = []
-            for _i in range(1, len(_recent_attack_sets)):
-                _a, _b = _recent_attack_sets[_i - 1], _recent_attack_sets[_i]
-                _j = len(_a & _b) / len(_a | _b) if (_a | _b) else 0.0
-                _jaccards.append(_j)
-            if all(j > 0.70 for j in _jaccards):
-                log_lines.append(
-                    f"Stall detected (Jaccard overlaps {[f'{j:.2f}' for j in _jaccards]} "
-                    f"over last 4 rounds) — forcing convergence."
-                )
-                print(
-                    f"  [Supervisor] Stall detected: Jaccard={_jaccards[-1]:.2f} "
-                    f"above threshold 0.70 over last 4 rounds — forcing convergence."
-                )
-                current["skeptic_attacks_on_this"] = []
-                converged = True
-                break
-
-        if not attacks and not skeptic.get("satisfied"):
-            skeptic["satisfied"] = True
-
-        if skeptic.get("satisfied") or not attacks:
-            current["skeptic_attacks_on_this"] = []
-            _MIN_ALTERNATIVES = min(4, max(3, int(os.environ.get("MIN_ALTERNATIVES", "3"))))
-
-            def _accepted_count(alt_list: list) -> int:
-                cnt = 0
-                for _a in alt_list:
-                    if _a.get("skeptic_blocked"):
-                        continue
-                    cnt += 1
-                return cnt
-
-            _accepted_so_far = _accepted_count(alternatives)
-            if _accepted_so_far >= _MIN_ALTERNATIVES:
-                log_lines.append(
-                    f"Skeptic satisfied on {current.get('name')} but accepted alternatives="
-                    f"{_accepted_so_far} ≥ {_MIN_ALTERNATIVES} — converged, stopping loop."
-                )
-                converged = True
-                break
-
-            log_lines.append(
-                f"Skeptic satisfied on {current.get('name')} but only "
-                f"{_accepted_so_far}/{_MIN_ALTERNATIVES} accepted alternatives so far "
-                f"— forcing mediator to continue."
-            )
-            attacks = [
-                f"Required minimum {_MIN_ALTERNATIVES} ACCEPTED alternatives not reached "
-                f"(currently {_accepted_so_far}). Generate a spatially distinct alternative "
-                f"with a different structural approach from all prior alternatives."
-            ]
-            skeptic = dict(skeptic)
-            skeptic["attacks"] = attacks
-            skeptic["satisfied"] = False
-
-        _trial_ivs = active_ivs
-        # Compute concept context ONCE per outer iteration — consuming it on every
-        # regen attempt was draining _used_concept_indices prematurely, causing
-        # concepts to run out and the mediator to cycle the same concept repeatedly.
-        _concept_ctx = _concept_context(idx)
-        _row_feedback = ""
-
-        mediator = run_mediator(
-            current, skeptic, specialist_outputs,
-            clarification_answers, vision_desc, typology,
-            xsec_context=_xsec_context + _concept_ctx,
-            row_ft=_row_ft,
-            prior_names=[a.get("name", "") for a in alternatives],
-            persona_evals=persona_evals,
-            oneway=_oneway,
-            correction_memory=correction_memory,
-            row_validation_feedback=_row_feedback,
-        )
-        next_alt = mediator.get("next_alternative")
-        if isinstance(next_alt, dict):
-            _trial_ivs = next_alt.get("interventions") or active_ivs
-            if isinstance(_trial_ivs, list) and _trial_ivs:
-                _trial_ivs, _row_feasible, _infeasible_reason, _row_val = (
-                    _clamp_normalize_and_check_feasibility(
-                        _trial_ivs, next_alt, _oneway, _row_ft,
-                    )
-                )
-
-        if not isinstance(next_alt, dict):
-            _accepted_so_far = sum(
-                1 for _a in alternatives
-                if not _a.get("skeptic_blocked")
-            )
-            log_lines.append(
-                f"Mediator returned no alternative on attempt for "
-                f"{current.get('name')} (accepted so far: {_accepted_so_far}) — retrying once."
-            )
-            mediator = run_mediator(
-                current, skeptic, specialist_outputs,
-                clarification_answers, vision_desc, typology,
-                xsec_context=_xsec_context + _concept_ctx,
-                row_ft=_row_ft,
-                prior_names=[a.get("name", "") for a in alternatives],
-                persona_evals=persona_evals,
-                oneway=_oneway,
-                correction_memory=correction_memory,
-                row_validation_feedback=_row_feedback,
-            )
-            next_alt = mediator.get("next_alternative")
-            if not isinstance(next_alt, dict):
-                raise RuntimeError(
-                    f"Mediator failed to produce alternative for '{current.get('name')}' "
-                    f"after retry (design concept: {_philosophy_names[idx % len(_philosophy_names)]}). "
-                    f"Inspect mediator LLM response."
-                )
-            _trial_ivs = next_alt.get("interventions") or active_ivs
-            if isinstance(_trial_ivs, list) and _trial_ivs:
-                _trial_ivs, _row_feasible, _infeasible_reason, _row_val = (
-                    _clamp_normalize_and_check_feasibility(
-                        _trial_ivs, next_alt, _oneway, _row_ft,
-                    )
-                )
-
-        philosophy_name = _philosophy_names[idx % len(_philosophy_names)]
-        next_alt.setdefault("name", philosophy_name)
-        _generic = re.match(r"^Option\s+[A-E]\s*[—\-]", next_alt.get("name", ""))
-        if _generic:
-            next_alt["name"] = philosophy_name
-
-        _attacks_resolved_raw = mediator.get("attacks_resolved") or []
-        _resolved_pairs = []
-        _resolved_texts = []
-        for item in _attacks_resolved_raw:
-            if isinstance(item, dict):
-                a_text = item.get("attack", "")
-                a_res = item.get("resolution", "")
-                if a_text:
-                    _resolved_pairs.append({"attack": a_text, "resolution": a_res})
-                    _resolved_texts.append(a_res or a_text)
-            elif isinstance(item, str):
-                _resolved_texts.append(item)
-
-        next_alt.setdefault(
-            "emphasis",
-            _resolved_texts[0] if _resolved_texts else "Revised design",
-        )
-        next_alt.setdefault("tradeoffs", "; ".join(mediator.get("accepted_tradeoffs") or []) or "Residual trade-offs accepted.")
-        next_ivs = _trial_ivs
-
-        built = _alternative_from_interventions(
-            next_alt.get("name"),
-            next_alt.get("emphasis", ""),
-            next_alt.get("tradeoffs", ""),
-            next_ivs,
-            resolves_from=current.get("name"),
-            description=next_alt.get("description", ""),
-            design_specs=next_alt.get("design_specs", ""),
-            rag_sources=next_alt.get("rag_sources") or [],
-            rationale=next_alt.get("rationale", ""),
-            oneway=_oneway,
-        )
-        built["attacks_resolved"] = list(current.get("attacks_resolved") or []) + _resolved_texts
-        built["accepted_tradeoffs"] = mediator.get("accepted_tradeoffs") or []
-        if _oneway:
-            built["oneway"] = True
-            built["_oneway"] = True
-
-        # If lane count mismatch detected, append to row_feedback for next iteration
-        _lc_mismatch = built.pop("lane_count_mismatch", "")
-        if _lc_mismatch:
-            _row_feedback = (_row_feedback or "") + f"\n\n{_lc_mismatch}"
-            log_lines.append(f"Lane count mismatch detected in '{built.get('name','?')}' — feedback injected for next mediator call.")
-
-        _built_xs = built.get("cross_section") or []
-        _dup = any(
-            alt.get("cross_section") == _built_xs
-            for alt in alternatives
-            if alt.get("cross_section")
-        )
-        if _dup and _built_xs:
-            log_lines.append(
-                f"Rejected {built.get('name')}: identical cross-section to prior alternative "
-                f"— continuing loop (not terminating)."
-            )
-            idx += 1
-            continue
-
-        # Policy-position dedup: reject if the (label, action) signature is
-        # identical to an existing alternative. FIX: this used to compare
-        # labels only, which was correct when widths carried the real
-        # differentiation (same labels, different widths = same policy).
-        # Under the qualitative contract there's no width left to carry that
-        # differentiation — the element inventory is largely fixed across
-        # alternatives and only the ACTION per element differs (add vs widen
-        # vs unchanged). Comparing labels alone would now falsely flag almost
-        # every alternative after the first as a duplicate. Reusing
-        # _cross_section_signature (label+action) fixes this and avoids a
-        # second hand-rolled signature implementation.
-        _built_type_sig = frozenset(k for k, _ in _cross_section_signature(_built_xs))
-        _policy_dup = any(
-            frozenset(k for k, _ in _cross_section_signature(alt.get("cross_section") or [])) == _built_type_sig
-            for alt in alternatives
-            if alt.get("cross_section") and _built_type_sig
-        )
-        if _policy_dup:
-            log_lines.append(
-                f"Rejected {built.get('name')}: same element/action signature as a prior "
-                f"alternative — mediator must propose a different policy position "
-                f"(different element types or actions)."
-            )
-            idx += 1
-            continue
-
-        _prev_xs = current.get("cross_section") or []
-        if _cross_section_structurally_different(_prev_xs, _built_xs):
-            try:
-                specialist_outputs = _revalidate_specialists_for_alternative(
-                    built, specialist_outputs, vision_desc, typology, query,
-                    clarification_answers=clarification_answers,
-                )
-                log_lines.append(
-                    f"Structural change detected ({current.get('name')} → {built.get('name')}) "
-                    f"— re-validated specialist agent(s)."
-                )
-            except Exception as _rv:
-                log_lines.append(f"Specialist re-validation failed: {_rv}")
-                built["specialist_revalidation_skipped"] = str(_rv)
-
-        for pair in _resolved_pairs:
-            resolved_attacks_history.append({
-                "attack": pair["attack"],
-                "alternative": built.get("name"),
-                "claimed_resolution": pair["resolution"],
-            })
-        if len(resolved_attacks_history) > 12:
-            resolved_attacks_history = resolved_attacks_history[-12:]
-
-        _fp = _policy_fingerprint(built)
-        _existing_fps = {_policy_fingerprint(a) for a in alternatives}
-        if _fp in _existing_fps:
-            log_lines.append(
-                f"DiversityConstraint: rejected '{built.get('name')}' — duplicate policy "
-                f"fingerprint primary={_fp[0]} secondary={_fp[1]} iv_type={_fp[2]}."
-            )
-            print(
-                f"  [DiversityConstraint] Duplicate fingerprint {_fp} — "
-                f"skipping '{built.get('name')}' (need distinct policy position)."
-            )
-            idx += 1
-            continue
-
-        alternatives.append(built)
-        current = built
-        _consec_infeasible = 0
-        idx += 1
-        log_lines.append(f"Created {built.get('name')} resolving {len(built.get('attacks_resolved', []))} attack(s).")
-
-    if not converged and idx >= _HARD_CEILING:
-        log_lines.append(f"Hard ceiling ({_HARD_CEILING}) reached — stopping loop.")
-
-    return _finalize_alternatives(
-        alternatives, option_a, specialist_outputs, vision_desc, typology,
-        clarification_answers, _xsec_context, _row_ft, _oneway, persona_eval_fn,
-        design_space, log_lines,
-    )
-
-
 def _finalize_alternatives(
     alternatives: list,
     option_a: dict,
-    specialist_outputs: list,
     vision_desc: str,
     typology: str,
     clarification_answers: dict,
@@ -719,6 +244,7 @@ def _finalize_alternatives(
     persona_eval_fn,
     design_space: dict,
     log_lines: list,
+    persona_evals_history: list = None,
 ) -> tuple:
     """Post-generation pipeline shared by every alternative-generation
     strategy (the Qwen-mediator loop below, the Gemini concept loop in
@@ -729,7 +255,7 @@ def _finalize_alternatives(
     generator; call this on whatever `alternatives` list it produces.
     """
     # ── Post-loop diversity guard ─────────────────────────────────────────────
-    _post_loop_min = max(3, int(os.environ.get("MIN_ALTERNATIVES", "3")))
+    _post_loop_min = max(5, int(os.environ.get("MIN_ALTERNATIVES", "5")))
     _post_loop_accepted = [
         a for a in alternatives
         if not a.get("skeptic_blocked")
@@ -757,15 +283,26 @@ def _finalize_alternatives(
             if label not in _explore_candidates:
                 _explore_candidates.append(label)
 
-        _NUM_EXPLORATORY = max(4, _post_loop_min - len(_post_loop_accepted) + 2)
+        # FIX: this used to be max(4, gap + 2) — a hardcoded floor of 4 that
+        # overshot badly when the real gap was small (e.g. gap=1 still
+        # generated 4 exploratory alternatives, producing 8 total instead of
+        # 5). Target the exact gap, with a small retry buffer for failures/
+        # duplicates, and stop as soon as the target is met so we don't waste
+        # API calls generating alternatives that just get trimmed later.
+        _exploratory_gap = max(0, _post_loop_min - len(_post_loop_accepted))
+        _NUM_EXPLORATORY = _exploratory_gap + 2 if _exploratory_gap else 0
+        _exploratory_added = 0
         for _i in range(_NUM_EXPLORATORY):
+            if _exploratory_added >= _exploratory_gap:
+                break
             _relax_target = _explore_candidates[_i] if _i < len(_explore_candidates) else None
             _fb = _run_exploratory_mediator(
-                _explore_seed, specialist_outputs, vision_desc, typology,
+                _explore_seed, vision_desc, typology,
                 clarification_answers, xsec_context, row_ft, oneway,
                 prior_names=[a.get("name", "") for a in alternatives],
                 relax_target=_relax_target,
                 persona_eval_fn=persona_eval_fn,
+                persona_evals_history=persona_evals_history,
             )
             if _fb is None:
                 log_lines.append(
@@ -793,10 +330,11 @@ def _finalize_alternatives(
                 _fb["oneway"] = True
                 _fb["oneway"] = True
             alternatives.append(_fb)
+            _exploratory_added += 1
             log_lines.append(f"Exploratory alternative added: '{_fb.get('name')}'.")
             print(f"  [DiversityGuard] Added exploratory alternative: '{_fb.get('name')}'.")
 
-    _MIN_ALTERNATIVES = max(3, int(os.environ.get("MIN_ALTERNATIVES", "3")))
+    _MIN_ALTERNATIVES = max(5, int(os.environ.get("MIN_ALTERNATIVES", "5")))
     _accepted = [
         a for a in alternatives
         if not a.get("skeptic_blocked")
@@ -828,14 +366,14 @@ def _finalize_alternatives(
     # eligible alternatives, demote to a soft warning instead. Ensures 3-tier
     # selection always has at least 3 candidates so Balanced/Conventional cannot
     # be structurally forced onto the same index.
-    _SKEPTIC_MIN_ELIGIBLE = max(3, int(os.environ.get("MIN_ALTERNATIVES", "3")))
+    _SKEPTIC_MIN_ELIGIBLE = max(5, int(os.environ.get("MIN_ALTERNATIVES", "5")))
 
     # First pass: mark candidates for blocking.
     _block_candidates: list[int] = []
     for _ri, _alt in enumerate(alternatives):
         _open_attacks = [
             a for a in (_alt.get("skeptic_attacks_on_this") or [])
-            if a and a.strip()
+            if (a.get("text", "").strip() if isinstance(a, dict) else str(a).strip())
         ]
         _total_attacks = len(_open_attacks) + len(_alt.get("attacks_resolved") or [])
         _ratio = len(_open_attacks) / _total_attacks if _total_attacks else 0.0
@@ -848,7 +386,7 @@ def _finalize_alternatives(
     for _ri, _alt in enumerate(alternatives):
         _open_attacks = [
             a for a in (_alt.get("skeptic_attacks_on_this") or [])
-            if a and a.strip()
+            if (a.get("text", "").strip() if isinstance(a, dict) else str(a).strip())
         ]
         _total_attacks = len(_open_attacks) + len(_alt.get("attacks_resolved") or [])
         _ratio = len(_open_attacks) / _total_attacks if _total_attacks else 0.0
@@ -966,5 +504,33 @@ def _finalize_alternatives(
         f"transitional='{alternatives[_trans_idx].get('name')}' | "
         f"innovative='{alternatives[_innov_idx].get('name')}'"
     )
+
+    # ── Final trim: exactly _MIN_ALTERNATIVES (5) alternatives, always ─────
+    # Must run after tier assignment (indices above are only valid against
+    # the full pool) but before return. The 3 tiered alternatives are always
+    # kept; remaining slots are filled preferring eligible (non-blocked)
+    # alternatives in original order, falling back to blocked ones only if
+    # there aren't enough eligible to reach the target. Tier indices and
+    # recommended_index are then recomputed by object identity against the
+    # trimmed list, so 'recommended'/'recommendation_tier' stay correct.
+    if len(alternatives) > _MIN_ALTERNATIVES:
+        _tier_objs = {id(alternatives[_conv_idx]), id(alternatives[_trans_idx]), id(alternatives[_innov_idx])}
+        _kept = [a for a in alternatives if id(a) in _tier_objs]
+        _fill_pool_eligible = [a for a in alternatives if id(a) not in _tier_objs and not a.get("skeptic_blocked")]
+        _fill_pool_blocked = [a for a in alternatives if id(a) not in _tier_objs and a.get("skeptic_blocked")]
+        for _a in _fill_pool_eligible + _fill_pool_blocked:
+            if len(_kept) >= _MIN_ALTERNATIVES:
+                break
+            _kept.append(_a)
+        log_lines.append(
+            f"Final trim: {len(alternatives)} -> {len(_kept)} alternatives "
+            f"(kept all 3 tiered + filled remaining slots)."
+        )
+        print(f"  [FinalTrim] {len(alternatives)} -> {len(_kept)} alternatives.")
+        alternatives = _kept
+        _conv_idx  = next(_i for _i, _a in enumerate(alternatives) if _a.get("recommendation_tier") == "conventional")
+        _trans_idx = next(_i for _i, _a in enumerate(alternatives) if _a.get("recommendation_tier") == "transitional")
+        _innov_idx = next(_i for _i, _a in enumerate(alternatives) if _a.get("recommendation_tier") == "innovative")
+        recommended_index = _trans_idx
 
     return alternatives, recommended_index, log_lines, design_space

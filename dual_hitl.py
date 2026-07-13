@@ -11,141 +11,9 @@ from dual_retrieval import _extract_json_payload
 
 # ── Change 2: Cross-section HITL helpers ─────────────────────────────────────
 
-def apply_hitl_corrections(cross_section: dict, osm_data: dict, corrections: dict) -> dict:
-    """
-    Apply user-supplied corrections to the confirmed cross-section.
-
-    Supported correction keys (all optional):
-      lanes         — total through lane count (int)
-      oneway        — yes/no
-      lane_width    — width in feet for all travel lanes (float)
-      sidewalk      — sidewalk width ft (applied to both sides)
-      parking       — parking lane width ft (applied to both sides if present; 0 to remove)
-      median        — median width ft (0 to remove)
-
-    After applying, rebuilds the elements list from scratch using the corrected
-    values and marks every element source as "hitl".  The cross_section dict is
-    mutated in-place and returned.
-
-    Change 6 note: ROW conservation is the caller's responsibility — this function
-    faithfully reflects what the human typed; the pipeline asserts conservation
-    downstream.
-    """
-    if "lanes" in corrections:
-        # Store under BOTH field names so downstream code using either key picks it up.
-        # OSM raw data uses "lanes"; the processed osm_data dict uses "lane_count".
-        lane_int = int(corrections["lanes"])
-        osm_data["lanes"] = lane_int
-        osm_data["lane_count"] = lane_int
-    if "oneway" in corrections:
-        osm_data["oneway"] = corrections["oneway"]
-
-    elements = cross_section.get("elements", [])
-
-    def _existing_width(keyword: str, default: float) -> float:
-        return next(
-            (e["width_ft"] for e in elements if keyword in e.get("label", "").lower()),
-            default,
-        )
-
-    # Read lane_count from EITHER canonical field ("lane_count" preferred, "lanes" fallback).
-    _raw_lanes = osm_data.get("lane_count") or osm_data.get("lanes") or 4
-    lane_count  = int(_raw_lanes)
-    lane_width  = float(corrections.get("lane_width",  _existing_width("lane", 10.5)))
-    sw_width    = float(corrections.get("sidewalk",    _existing_width("sidewalk", 11.0)))
-    pk_width    = float(corrections.get("parking",     _existing_width("parking", 0.0)))
-    median_w    = float(corrections.get("median",      _existing_width("median", 0.0)))
-
-    new_elements = []
-    new_elements.append({"label": "Left Sidewalk",  "width_ft": sw_width,   "source": "hitl"})
-    if pk_width > 0:
-        new_elements.append({"label": "Left Parking",   "width_ft": pk_width,   "source": "hitl"})
-    for i in range(lane_count):
-        new_elements.append({"label": f"Travel Lane {i + 1}", "width_ft": lane_width, "source": "hitl"})
-    if median_w > 0:
-        new_elements.append({"label": "Median",         "width_ft": median_w,   "source": "hitl"})
-    if pk_width > 0:
-        new_elements.append({"label": "Right Parking",  "width_ft": pk_width,   "source": "hitl"})
-    new_elements.append({"label": "Right Sidewalk", "width_ft": sw_width,   "source": "hitl"})
-
-    cross_section["elements"] = new_elements
-    cross_section["source"] = "hitl_confirmed"
-    return cross_section
-
-
-def confirm_cross_section_hitl(cross_section: dict, osm_data: dict,
-                                interactive: bool = True) -> dict:
-    """
-    Change 2: Print the parsed cross-section as a human-readable table, ask the
-    user to confirm or correct it, block execution until Enter is pressed, and
-    return the (possibly corrected) cross_section dict.
-
-    Pass interactive=False in non-interactive/CI environments — the function
-    will print the table, log a confirmation, and return immediately without
-    calling input().
-
-    Typical usage in the notebook (between cross-section extraction and alternative
-    generation cells):
-
-        cross_section = confirm_cross_section_hitl(cross_section, osm_data)
-    """
-    elements = cross_section.get("elements", [])
-    osm = osm_data or {}
-    row_total = sum(float(e.get("width_ft", 0)) for e in elements)
-    oneway_label = "ONE-WAY" if str(osm.get("oneway", "")).lower() == "yes" else "TWO-WAY"
-
-    print("\n" + "=" * 70)
-    print("  CROSS-SECTION REVIEW — CONFIRM BEFORE ALTERNATIVES ARE GENERATED")
-    print("=" * 70)
-    print(
-        f"\n  Road: {osm.get('name', 'Unknown')}  |  "
-        f"Directionality: {oneway_label}  |  "
-        f"OSM lane count: {osm.get('lanes', 'unknown')}"
-    )
-    print()
-    print(f"  {'Element':<25} {'Width (ft)':>10}  {'Source'}")
-    print(f"  {'-' * 25} {'-' * 10}  {'-' * 20}")
-    for elem in elements:
-        print(
-            f"  {elem.get('label', '?'):<25} "
-            f"{float(elem.get('width_ft', 0)):>10.1f}  "
-            f"{elem.get('source', 'unknown')}"
-        )
-    print()
-    print(f"  ROW total: {row_total:.1f} ft")
-    print()
-
-    if not interactive or os.environ.get("HITL_NONINTERACTIVE") == "1":
-        print("  ✓ Cross-section auto-confirmed (non-interactive mode).")
-        print("=" * 70 + "\n")
-        cross_section.setdefault("source", "hitl_confirmed")
-        return cross_section
-
-    print("  If this is CORRECT: press Enter to continue.")
-    print("  If WRONG: type corrections in this format and press Enter:")
-    print("    e.g.  lanes=4  oneway=yes  sidewalk=11  parking=8  lane_width=10.5")
-    print()
-
-    try:
-        user_input = input("  Your input (or Enter to confirm): ").strip()
-    except EOFError:
-        user_input = ""
-
-    if user_input:
-        corrections: dict = {}
-        for token in user_input.split():
-            if "=" in token:
-                k, v = token.split("=", 1)
-                corrections[k.strip()] = v.strip()
-        cross_section = apply_hitl_corrections(cross_section, osm_data, corrections)
-        new_total = sum(float(e.get("width_ft", 0)) for e in cross_section.get("elements", []))
-        print(f"\n  ✓ Corrections applied. New ROW total: {new_total:.1f} ft")
-    else:
-        cross_section.setdefault("source", "hitl_confirmed")
-        print("\n  ✓ Cross-section confirmed.")
-
-    print("=" * 70 + "\n")
-    return cross_section
+# apply_hitl_corrections and confirm_cross_section_hitl (dead twins of the
+# live dual_osm.py versions) were deleted here — confirmed unreachable via
+# repo-wide import grep; hitl_nodes.py imports both exclusively from dual_osm.
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -861,7 +729,7 @@ def file_based_hitl(original_interventions, query, vision_desc, thread_id="run",
 
     if os.environ.get("HITL_NONINTERACTIVE") != "1":
         try:
-            input("[press ENTER when done editing] > ")
+            _prompt_user_note("[press ENTER when done editing] > ")
         except EOFError as exc:
             raise RuntimeError(
                 "Interactive HITL requested, but stdin is not available. Open/edit the HITL JSON and call resume_pipeline(...), or set HITL_NONINTERACTIVE=1 to continue automatically."
@@ -948,7 +816,7 @@ def _parse_issue_operations_llm(note: str, issues: list) -> list[dict]:
 
     catalog = [
         {"id": it["id"], "title": it["title"], "body": it["body"][:240],
-         "category": it["category"]}
+         "category": it["category"], "confidence": it.get("confidence", "")}
         for it in _ensure_issue_ids(issues)
     ]
     prompt = (
@@ -959,8 +827,12 @@ def _parse_issue_operations_llm(note: str, issues: list) -> list[dict]:
         '{"op": "add"|"edit"|"delete", "id": "<issue-id>", "fields": {...}, '
         '"match_reason": "<why this issue was chosen for edit/delete>"}\n\n'
         "Rules:\n"
-        "- op=add: id may be omitted; fields must include title, body; category optional.\n"
+        "- op=add: id may be omitted; fields must include title, body; category and confidence "
+        "optional.\n"
         "- op=edit: id must reference an existing issue; fields contains ONLY changed keys.\n"
+        "- Valid field keys are: title, body, category, confidence. Set confidence whenever the "
+        "note specifies an evidence type or source such as measured data, crash data, or GSV, "
+        "rather than leaving it to default.\n"
         "- op=delete: id must reference an existing issue.\n"
         "- If the note is ambiguous between two issues, pick the best match and explain in match_reason.\n"
         "- If the user AFFIRMS a feature EXISTS (e.g. 'there are crosswalks', 'we have curb ramps'), "
@@ -1099,13 +971,17 @@ def nl_identified_issues_hitl(issues: list, thread_id: str,
     applied_notes: list[str] = []
     clarification_note = _prompt_clarifying_questions(clarifying_questions, thread_id)
     if clarification_note:
+        # LONG-TERM FIX (2026-07-11): previously auto-applied whatever operations
+        # the LLM derived from the freeform answer, with no review step — the
+        # answer alone was sufficient to change the issues list. Clarifying
+        # answers are often just clarification, not a request to edit the
+        # catalog, so operations are now proposed and shown before applying,
+        # and require explicit confirmation (or HITL_AUTO_APPROVE=1, matching
+        # the pattern used elsewhere in this file).
         try:
             operations = _parse_clarification_operations_llm(
                 clarification_note, clarifying_questions, issues
             )
-            issues, warnings = apply_identified_issue_operations(issues, operations)
-            for w in warnings:
-                print(f"  [IssuesHITL] ⚠ {w}")
         except Exception as exc:
             print(
                 f"[HITL] ⚠ WARNING: LLM-based clarification resolution failed ({exc}) — "
@@ -1114,59 +990,118 @@ def nl_identified_issues_hitl(issues: list, thread_id: str,
             )
             from dual_hitl_issues import apply_user_affirmation_to_issues
             issues = apply_user_affirmation_to_issues(clarification_note, issues)
-        applied_notes.append(clarification_note)
+            applied_notes.append(clarification_note)
+            operations = None
+
+        if operations is not None:
+            if not operations:
+                print(
+                    "  [IssuesHITL] Answer read as clarification only — no issue-catalog "
+                    "changes proposed."
+                )
+            else:
+                print(f"\n  [IssuesHITL] Proposed change(s) from your answer:")
+                for i, op in enumerate(operations, 1):
+                    op_type = op.get("op", "?")
+                    target = op.get("id", "(new)")
+                    reason = op.get("match_reason", "")
+                    print(f"    {i}. {op_type} {target} — {reason}")
+                    for k, v in (op.get("fields") or {}).items():
+                        preview = (str(v)[:100] + "…") if len(str(v)) > 100 else v
+                        print(f"       {k}: {preview}")
+
+                if os.environ.get("HITL_AUTO_APPROVE") == "1":
+                    print("  [IssuesHITL] HITL_AUTO_APPROVE=1 — applying proposed change(s).")
+                    confirm = "y"
+                else:
+                    confirm = _prompt_user_note(
+                        "\n  Apply these change(s) to the issues list? "
+                        "[y/N, or comma-separated numbers to apply a subset]: "
+                    ).strip().lower()
+
+                if confirm in ("y", "yes"):
+                    selected_ops = operations
+                elif confirm and all(c.isdigit() or c in ", " for c in confirm):
+                    idxs = {int(x) for x in confirm.replace(" ", "").split(",") if x}
+                    selected_ops = [op for i, op in enumerate(operations, 1) if i in idxs]
+                else:
+                    selected_ops = []
+
+                if selected_ops:
+                    issues, warnings = apply_identified_issue_operations(issues, selected_ops)
+                    for w in warnings:
+                        print(f"  [IssuesHITL] ⚠ {w}")
+                    print(
+                        f"  [IssuesHITL] Applied {len(selected_ops)} of {len(operations)} "
+                        f"proposed change(s)."
+                    )
+                else:
+                    print("  [IssuesHITL] No changes applied — answer treated as clarification only.")
+            applied_notes.append(clarification_note)
 
     issues = _ensure_issue_ids(issues)
-    print_identified_issues_table(issues, title="IDENTIFIED ISSUES — HUMAN REVIEW REQUIRED (Section 3)")
 
     if os.environ.get("HITL_NONINTERACTIVE") == "1":
+        print_identified_issues_table(issues, title="IDENTIFIED ISSUES — HUMAN REVIEW REQUIRED (Section 3)")
         print("[HITL] HITL_NONINTERACTIVE=1 — approving issues as-is.")
         return issues, "; ".join(applied_notes)
 
-    try:
-        note = _prompt_user_note(
-            "\nDescribe any corrections (e.g. 'add a roundabout, fix the crosswalk finding — "
-            "there is already a crosswalk there'), or press Enter to approve as-is:\n> "
-        ).strip()
-    except EOFError as exc:
-        fp = write_identified_issues_for_review(issues, thread_id)
-        raise HitlPipelinePause(
-            stage="identified_issues",
-            thread_id=thread_id,
-            file_path=str(fp),
-            message=(
-                f"Identified-issues review paused. Re-run this cell and enter a correction note, "
-                f"or edit {fp} then call resume_pipeline('{thread_id}')."
-            ),
-        ) from exc
-
-    if not note:
-        print("[HITL] ✓ No changes — identified issues approved as-is.")
-        return issues, "; ".join(applied_notes)
-
-    from dual_hitl_issues import looks_like_geometry_correction
-    if looks_like_geometry_correction(note):
-        print(
-            "[HITL] Geometry/cross-section correction detected during issue review — "
-            "leaving issue cards unchanged and forwarding note to structured HITL memory."
-        )
-        applied_notes.append(note)
-        return issues, "; ".join(applied_notes)
-
+    # LOOP FIX (this session): previously this function applied at most ONE
+    # correction note, printed a table titled "(confirm below)" that nothing
+    # ever actually confirmed, and returned unconditionally — the caller then
+    # stamped identified_issues_approved=True regardless. Now loops: redisplay
+    # the current table, take a note, apply it, redisplay again, and only
+    # return once the reviewer presses Enter or types "approved".
     approved = list(issues)
-    try:
-        operations = _parse_issue_operations_llm(note, issues)
-        approved, warnings = apply_identified_issue_operations(issues, operations)
-        for w in warnings:
-            print(f"  [IssuesHITL] ⚠ {w}")
-        print(f"[HITL] ✓ Applied {len(operations)} operation(s) from your note.")
-    except Exception as exc:
-        print(f"[HITL] ⚠ Could not parse/apply note via LLM ({exc}). Issues unchanged.")
-        approved = issues
+    table_title = "IDENTIFIED ISSUES — HUMAN REVIEW REQUIRED (Section 3)"
+    while True:
+        print_identified_issues_table(approved, title=table_title)
+        try:
+            note = _prompt_user_note(
+                "\nDescribe any corrections (e.g. 'add a roundabout, fix the crosswalk finding — "
+                "there is already a crosswalk there'), or press Enter / type 'approved' to confirm:\n> "
+            ).strip()
+        except EOFError as exc:
+            fp = write_identified_issues_for_review(approved, thread_id)
+            raise HitlPipelinePause(
+                stage="identified_issues",
+                thread_id=thread_id,
+                file_path=str(fp),
+                message=(
+                    f"Identified-issues review paused. Re-run this cell and enter a correction note, "
+                    f"or edit {fp} then call resume_pipeline('{thread_id}')."
+                ),
+            ) from exc
 
-    print_identified_issues_table(approved, title="CORRECTED IDENTIFIED ISSUES (confirm below)")
-    applied_notes.append(note)
-    return approved, "; ".join(applied_notes)
+        if not note or note.strip().lower() in ("approved", "approve"):
+            print("[HITL] ✓ Identified issues approved.")
+            return approved, "; ".join(applied_notes)
+
+        from dual_hitl_issues import looks_like_geometry_correction
+        if looks_like_geometry_correction(note):
+            # Geometry notes and issue-card corrections are not mutually
+            # exclusive — fall through to also apply any issue operations
+            # in the note. There is no separate structured-geometry store
+            # here; this is logged for awareness only, not applied to
+            # cross-section state. Corridor geometry corrections still go
+            # through the cross-section HITL gate (Stage 3), not this path.
+            print(
+                "[HITL] Geometry/cross-section language detected during issue review "
+                "— logged for awareness only, not applied to cross-section state. "
+                "Any issue-card operations in the same note will still be applied below."
+            )
+
+        try:
+            operations = _parse_issue_operations_llm(note, approved)
+            approved, warnings = apply_identified_issue_operations(approved, operations)
+            for w in warnings:
+                print(f"  [IssuesHITL] ⚠ {w}")
+            print(f"[HITL] ✓ Applied {len(operations)} operation(s) from your note.")
+        except Exception as exc:
+            print(f"[HITL] ⚠ Could not parse/apply note via LLM ({exc}). Issues unchanged this round.")
+
+        applied_notes.append(note)
+        table_title = "CORRECTED IDENTIFIED ISSUES (confirm below, or press Enter/'approved' to accept)"
 
 
 def write_identified_issues_for_review(issues: list, thread_id: str) -> Path:

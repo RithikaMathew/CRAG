@@ -410,6 +410,19 @@ def _scrub_vision(text: str) -> str:
     text = _re.sub(r"\\[a-zA-Z]+\b", "", text)
     text = _re.sub(r"\n*#{0,4}\s*Final Answer\b.*$", "", text,
                    flags=_re.DOTALL | _re.IGNORECASE)
+    # Collapse pipeline-internal lane-count reconciliation brackets before this
+    # text reaches any downstream LLM prompt. Previously only stripped at final
+    # report-render time (dual_report/helpers.py::strip_hitl_correction_leaks),
+    # so every persona-eval, roadway-engineer, ideation, and mediator prompt was
+    # seeing the raw "[VISION STATED X — OVERRIDDEN BY OSM: Y]" annotation as
+    # part of the vision description text, not just its resolved value Y.
+    # Same regex as strip_hitl_correction_leaks, kept in sync intentionally.
+    text = _re.sub(
+        r"\[VISION STATED [^\]]+ OVERRIDDEN BY OSM:\s*([^\]]+)\]",
+        r"\1",
+        text,
+        flags=_re.IGNORECASE,
+    )
     text = _re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 

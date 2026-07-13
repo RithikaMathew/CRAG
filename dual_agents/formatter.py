@@ -206,6 +206,17 @@ def format_alternatives_markdown(alternatives: list, recommended_index: int,
             parts.append(f"**Description:** {description}\n")
 
         rationale = (alt.get("rationale") or "").strip()
+        if rationale:
+            parts.append(f"**Rationale:** {rationale}\n")
+
+        tradeoffs = (alt.get("tradeoffs") or "").strip()
+        if tradeoffs:
+            parts.append(f"**Tradeoffs:** {tradeoffs}\n")
+
+        core_tradeoff = (alt.get("core_tradeoff_oneliner") or "").strip()
+        if core_tradeoff:
+            parts.append(f"**Core Tradeoff:** {core_tradeoff}\n")
+
         emphasis = (alt.get("emphasis") or "").strip()
         if emphasis and emphasis != description and emphasis != rationale:
             parts.append(f"**Emphasis:** {emphasis}\n")
@@ -277,7 +288,28 @@ def format_alternatives_markdown(alternatives: list, recommended_index: int,
         if attacks:
             parts.append("**Skeptic attacks:**\n")
             for a in attacks:
-                parts.append(f"- {a}")
+                _a_text = (a.get("text", "").strip() if isinstance(a, dict) else str(a).strip())
+                if not _a_text:
+                    continue
+                _a_source = a.get("source") if isinstance(a, dict) else None
+                _a_suffix = f" *(source: {_a_source})*" if _a_source else ""
+                parts.append(f"- {_a_text}{_a_suffix}")
+            parts.append("")
+        _verified = alt.get("verified_claims") or []
+        if _verified:
+            parts.append("**Standards checks performed:**\n")
+            for _vc in _verified:
+                _vc_claim = (
+                    str(_vc.get("claim", "")).strip() if isinstance(_vc, dict) else ""
+                )
+                if not _vc_claim:
+                    continue
+                _vc_result = _vc.get("result", "unverifiable") if isinstance(_vc, dict) else "unverifiable"
+                _vc_label = (
+                    "contradicted — see skeptic attacks" if _vc_result == "contradicted"
+                    else "supported by corpus"
+                )
+                parts.append(f"- {_vc_claim} *({_vc_label})*")
             parts.append("")
 
         image_path = alt.get("cross_section_image_path") or alt.get("cross_section_image")

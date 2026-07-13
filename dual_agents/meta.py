@@ -1,39 +1,6 @@
 import os
-import json
-import re
 from typing import Any, Dict, List, Optional
 from dual_core import full_crag_retrieve
-from dual_personas import PERSONAS
-from prompt_logger import _log_prompt
-
-# agent_id (spec) → PERSONAS key (legacy dict)
-AGENT_TO_PERSONA = {
-    "freight_driver": "Freight_Driver",
-    "pedestrian": "Pedestrian",
-    "cyclist": "Cyclist",
-    "older_adult": "Older_Adult_Person_with_Disability",
-    "child_pedestrian": "Child_Pedestrian",
-    "driver": "Driver",
-}
-
-ALL_SPECIALIST_IDS = list(AGENT_TO_PERSONA.keys())
-
-# NOTE: child_pedestrian is intentionally scoped to ["rag"] only, unlike every
-# other specialist. Its domain (child-specific pedestrian safety: school zones,
-# sight lines, crossing supervision) is narrowly standards-bound — NACTO/MUTCD/
-# ADA coverage is sufficient and consistent, so a Tavily web-search fallback
-# adds noise/inconsistency risk without adding real domain evidence. All other
-# specialists retain web-search fallback because their domains more often need
-# claims that are not fully covered by the local standards corpus. Confirmed
-# with R (P3-#15) — not an oversight, do not "fix" by adding tavily back.
-AGENT_TOOLS: Dict[str, List[str]] = {
-    "freight_driver":    ["rag", "tavily"],
-    "pedestrian":        ["rag", "tavily"],
-    "cyclist":           ["rag", "tavily"],
-    "older_adult":       ["rag", "tavily"],
-    "child_pedestrian":  ["rag"],
-    "driver":            ["rag", "tavily"],
-}
 
 _RAG_TOOL_CACHE: Dict[str, str] = {}
 
@@ -118,34 +85,6 @@ def _call_agent_tool(
     return f"[unknown tool: {tool_name}]"
 
 
-AGENT_PERSONA_META = {
-    "freight_driver": {
-        "age": 44,
-        "domain": "Turn radius, loading zones, clearances, signal timing",
-    },
-    "pedestrian": {
-        "age": 29,
-        "domain": "Sidewalk continuity, crossing time, lighting",
-    },
-    "cyclist": {
-        "age": 34,
-        "domain": "Door-zone, pavement, separation",
-    },
-    "older_adult": {
-        "age": 72,
-        "domain": "Slope, ramps, detectable warnings, crossing duration",
-    },
-    "child_pedestrian": {
-        "age": 9,
-        "domain": "Speed judgment, curb visibility, refuge islands",
-    },
-    "driver": {
-        "age": 45,
-        "domain": "Lane clarity, sight distance, drainage",
-    },
-}
-
-
 def handle_clarifications(stage_output: list, stage_name: str, interactive: bool = True) -> list:
     """Pause for user input when an agent flags insufficient confidence."""
     for item in stage_output:
@@ -155,9 +94,13 @@ def handle_clarifications(stage_output: list, stage_name: str, interactive: bool
         if interactive:
             print(f"\n[{stage_name}] {question}")
             try:
-                item["user_answer"] = input("Your answer: ").strip()
-            except EOFError:
-                item["user_answer"] = ""
+                from dual_hitl import _prompt_user_note
+                item["user_answer"] = _prompt_user_note("Your answer: ").strip()
+            except (ImportError, Exception):
+                try:
+                    item["user_answer"] = input("Your answer: ").strip()
+                except EOFError:
+                    item["user_answer"] = ""
         else:
             item["user_answer"] = ""
         item["clarification_needed"] = False

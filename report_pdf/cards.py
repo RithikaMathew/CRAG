@@ -12,6 +12,7 @@ from .helpers import (
     _wrap, _safe, _soft_wrap, TH, TC, TCL, BULL, BODY, BODY_L, SEC, SUB
 )
 from .data_helpers import _clean_md, _markdown_lines
+from dual_persona_eval.evaluator import _FAILURE_MARKERS
 
 try:
     from dual_report.helpers import clean_persona_field
@@ -67,7 +68,10 @@ def _persona_card_holistic(story: list, persona_name: str, persona_data: dict,
 
     def _cell(text, fallback=""):
         val = _scrub_persona_pdf_text(text or fallback or "")
-        return Paragraph(_clean_md(val) or "—", TCL)
+        cleaned = _clean_md(val) or "—"
+        if val and any(_marker in val for _marker in _FAILURE_MARKERS):
+            cleaned = f"⚠ {cleaned}"
+        return Paragraph(cleaned, TCL)
 
     # Three narrative criteria — current vs proposed
     crit_rows = [[
@@ -118,6 +122,11 @@ def _issue_card(story: list, issue: dict, idx: int, total: int):
     body = _clean_md(issue.get("body") or "")
     category = (issue.get("category") or "street_operations").replace("_", " ").title()
     confidence = _safe(issue.get("confidence") or "Inferred")
+    priority = (issue.get("priority") or "Medium").strip().title()
+    _priority_colors = {"High": colors.HexColor("#C0392B"),
+                         "Medium": colors.HexColor("#B7950B"),
+                         "Low": colors.HexColor("#616A6B")}
+    priority_color = _priority_colors.get(priority, colors.HexColor("#B7950B"))
 
     banner_st = _s(f"issue_banner_{idx}", fontSize=10.5, textColor=WHITE,
                    fontName="Helvetica-Bold", leading=14, leftIndent=8)
@@ -125,7 +134,10 @@ def _issue_card(story: list, issue: dict, idx: int, total: int):
 
     badge_st = _s(f"issue_badge_{idx}", fontSize=8.5, textColor=GRAY,
                   fontName="Helvetica-Bold", leading=12, spaceBefore=2)
+    priority_badge_st = _s(f"issue_priority_{idx}", fontSize=8.5, textColor=priority_color,
+                            fontName="Helvetica-Bold", leading=12, spaceBefore=1)
     story.append(Paragraph(f"{category}  •  {confidence}", badge_st))
+    story.append(Paragraph(f"PRIORITY: {priority}", priority_badge_st))
     story.append(Spacer(1, 4))
 
     if body:
@@ -442,7 +454,10 @@ def _persona_card_current(story: list, persona_name: str, persona_data: dict):
 
     def _cell(text, fallback=""):
         val = _scrub_persona_pdf_text(text or fallback or "")
-        return Paragraph(_clean_md(val) or "—", TCL)
+        cleaned = _clean_md(val) or "—"
+        if val and any(_marker in val for _marker in _FAILURE_MARKERS):
+            cleaned = f"⚠ {cleaned}"
+        return Paragraph(cleaned, TCL)
 
     # Three narrative criteria for current conditions only
     crit_rows = [[
@@ -506,7 +521,10 @@ def _persona_card_proposed(story: list, persona_name: str, persona_data: dict):
 
     def _cell(text, fallback=""):
         val = _scrub_persona_pdf_text(text or fallback or "")
-        return Paragraph(_clean_md(val) or "—", TCL)
+        cleaned = _clean_md(val) or "—"
+        if val and any(_marker in val for _marker in _FAILURE_MARKERS):
+            cleaned = f"⚠ {cleaned}"
+        return Paragraph(cleaned, TCL)
 
     # Three narrative criteria for proposed conditions
     crit_rows = [[

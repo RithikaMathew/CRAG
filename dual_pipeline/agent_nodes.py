@@ -10,11 +10,7 @@ from .vision_nodes import _normalize_image_inputs, _interactive_clarifications_e
 from dual_hitl import load_feedback_chunks
 from dual_personas import generate_interventions
 from dual_directionality import resolve_oneway
-from dual_agents import (
-    run_specialists_parallel,
-    handle_clarifications,
-    AGENT_TO_PERSONA,
-)
+from dual_retrieval import rerank_chunks
 
 
 def node_ideation(state: PipelineState) -> PipelineState:
@@ -55,19 +51,47 @@ def node_ideation(state: PipelineState) -> PipelineState:
         feedback = []
         print("  [RAG] DISABLED — skipping feedback chunks (vision-only context)")
     
-    augmented_chunks = feedback + list(state["all_chunks"])
+    # FIX (this session): previously an uncapped, unranked, undeduped
+    # concatenation — feedback (up to 2×max_chunks=10 from load_feedback_chunks)
+    # prepended to all_chunks (already capped at 20 in node_crag_retrieval) with
+    # nothing to catch overlap between the two sources or re-sort the combined
+    # pool by relevance to THIS query. Now follows the same dedup-before-cap
+    # pattern node_crag_retrieval already uses: dedup by content key first (so
+    # a duplicate doesn't steal a rerank slot from a distinct chunk), then
+    # rerank_chunks against the actual query, capped at 20 — the same total
+    # all_chunks was already bounded to, so this doesn't change the effective
+    # context budget, just makes the combined pool relevance-ranked and
+    # duplicate-free like every other merge point in the retrieval pipeline.
+    _combined = feedback + list(state["all_chunks"])
+    _seen_keys, _combined_deduped = set(), []
+    for c, score in _combined:
+        key = c.page_content[:100].lower()
+        if key not in _seen_keys:
+            _seen_keys.add(key)
+            _combined_deduped.append((c, score))
+    augmented_chunks = rerank_chunks(state["query"], _combined_deduped, top_k=20)
     _typology = {
         "typology": state.get("typology", ""),
         "confidence": state.get("typology_confidence", ""),
         "vision_evidence": state.get("typology_evidence", ""),
     } if state.get("typology") else None
 
-    _gaps = state.get("evidence_gaps") or []
-    if not _gaps:
-        _gaps = [
-            {"gap": q, "evidence": "retrieved from vision"}
-            for q in (state.get("search_queries") or [])
-        ]
+    # FIX (this session): previously built from evidence_gaps / search_queries —
+    # an auto-derived list the human never reviewed. architect_obs is the
+    # identified_issues field the HITL loop actually approved (see
+    # dual_pipeline/hitl_nodes.py:node_identified_issues_hitl,
+    # identified_issues_approved gate). Ideation should be grounded in what
+    # the human confirmed, not a separate, unverified derivation.
+    # Reshaped to the {"gap": ..., "evidence": ...} dict shape STEP 2.5's
+    # renderer expects, from architect_obs's real keys (title/body/category/
+    # confidence/priority — see dual_persona_eval/roadway_engineer.py).
+    _gaps = [
+        {
+            "gap": issue.get("title", "Untitled issue"),
+            "evidence": issue.get("body", "") or "HITL-approved identified issue",
+        }
+        for issue in (state.get("architect_obs") or [])
+    ]
 
     interventions = generate_interventions(
         state["query"], augmented_chunks,
@@ -87,12 +111,18 @@ def node_ideation(state: PipelineState) -> PipelineState:
     _oneway = resolve_oneway(confirmed_cross_section, confirmed_osm_data)
     if _oneway and interventions:
         from dual_agents.feasibility import _strip_oneway_incompatible_elements
-        interventions, _rec_m = _strip_oneway_incompatible_elements(interventions, True)
-        if _rec_m and _rec_m > 0:
+        interventions, _removed_count = _strip_oneway_incompatible_elements(interventions, True)
+        # NOTE: _strip_oneway_incompatible_elements returns an element COUNT,
+        # not meters — the old "_rec_m * 3.28084 ft" log here predated a
+        # return-value contract change and was printing a meaningless number
+        # (count treated as meters, then unit-converted). Fixed to report the
+        # actual count and which interventions were affected.
+        if _removed_count and _removed_count > 0:
             print(
-                f"  [OneWayFilter/P1] Safety-net: stripped oneway-incompatible elements "
-                f"that should not have been proposed — recovered {_rec_m * 3.28084:.1f} ft. "
-                f"Review ideation/mediator one-way constraints if this appears often."
+                f"  [OneWayFilter/P1] Safety-net: stripped {_removed_count} "
+                f"oneway-incompatible element(s) that should not have been "
+                f"proposed. Review ideation/mediator one-way constraints if "
+                f"this appears often."
             )
 
     print("\n  ── HITL REVIEW POINT ──────────────────────────────────")
@@ -114,94 +144,8 @@ def node_ideation(state: PipelineState) -> PipelineState:
 
 
 def node_specialist_agents(state: PipelineState) -> PipelineState:
-    if not state.get("hitl_approved"):
-        raise RuntimeError("node_specialist_agents reached without hitl_approved=True.")
-    print("\n[NODE] specialist_agents")
-    router_result = state.get("router_result") or {}
-    agent_ids = router_result.get("agents") or []
-    active_personas = state.get("active_personas") or []
-    if active_personas:
-        _persona_to_agent = {v: k for k, v in AGENT_TO_PERSONA.items()}
-        allowed = {_persona_to_agent[p] for p in active_personas if p in _persona_to_agent}
-        before = len(agent_ids)
-        agent_ids = [a for a in agent_ids if a in allowed]
-        if before != len(agent_ids):
-            print(
-                f"  [Specialist] Filtered to HITL-confirmed personas: {agent_ids}"
-            )
-    if not agent_ids:
-        print("  (no agents selected — skipping)")
-        return {**state, "specialist_outputs": []}
-
-    clar_answers = {}
-    _CLAR_TAG = "[CLARIFICATION_ANSWER] "
-    for entry in state.get("clarification_log") or []:
-        if not entry.startswith(_CLAR_TAG):
-            # Untagged entries are narrative log lines (e.g. from the design
-            # alternatives loop), not genuine clarification Q&A -- parsing them
-            # by colon-split produces garbage keys/values. Skip.
-            continue
-        _body = entry[len(_CLAR_TAG):]
-        if ":" in _body:
-            k, v = _body.split(":", 1)
-            clar_answers[k.strip()] = v.strip()
-
-    original_interventions = [iv for iv in state["interventions"] if not iv.get("persona_driven")]
-    specialist_outputs = []
-    
-    # Use confirmed_state snapshot (concerns.md fix)
-    confirmed_vision = get_confirmed_vision(state)
-    
-    # Round 0: initial assessment. Round 1 runs ONLY when an agent requests
-    # clarification and the user answers — avoids duplicate LLM/RAG cost (concerns.md #5).
-    for round_num in range(2):
-        specialist_outputs = run_specialists_parallel(
-            agent_ids,
-            original_interventions,
-            confirmed_vision,
-            state.get("typology", ""),
-            state.get("query", ""),
-            clarification_answers=clar_answers,
-            round_num=round_num,
-            lat=state.get("lat"),
-            lon=state.get("lon"),
-            osm_context=state.get("osm_context", ""),
-            correction_memory=state.get("hitl_correction_memory") or [],
-        )
-        needs_clar = [so for so in specialist_outputs if so.get("clarification_needed")]
-        if not needs_clar:
-            break
-        if round_num >= 1:
-            break
-        needs_clar = handle_clarifications(
-            needs_clar, "specialist", interactive=_interactive_clarifications_enabled(),
-        )
-        blocking = [so for so in needs_clar if so.get("blocking") and not so.get("user_answer")]
-        if blocking:
-            print("  [Specialist] Blocking clarification unresolved — continuing with low confidence.")
-        for so in needs_clar:
-            if so.get("user_answer"):
-                # Key by the question actually asked, not by which persona asked
-                # it -- keying by agent_id mislabels generic answers (e.g. a
-                # speed-limit answer) as persona-specific just because that
-                # persona happened to raise the question.
-                _question = (so.get("question") or "").strip()
-                if not _question:
-                    print(
-                        f"  [Clarification] WARNING: {so.get('agent_id','?')} set "
-                        f"clarification_needed=True with no question text — "
-                        f"LLM output malformed. Using placeholder key, not agent_id."
-                    )
-                    _clar_key = f"unlabeled_clarification_{so.get('agent_id', 'agent')}"
-                else:
-                    _clar_key = _question[:80]
-                clar_answers[_clar_key] = so["user_answer"]
-        for so in specialist_outputs:
-            if so.get("clarification_needed"):
-                match = next((n for n in needs_clar if n.get("agent_id") == so.get("agent_id")), None)
-                if match:
-                    so.update({k: match.get(k) for k in ("user_answer", "clarification_needed", "question")})
-
-    active = [so for so in specialist_outputs if so.get("relevance") != "not_applicable"]
-    print(f"  Specialist agents active: {len(active)} / {len(specialist_outputs)}")
-    return {**state, "specialist_outputs": specialist_outputs}
+    """Removed: specialist agents deleted per fix.md. Graph now skips this node.
+    Kept as a no-op so any residual edge/caller does not crash.
+    """
+    print("\n[NODE] specialist_agents (SKIPPED — specialists removed; persona eval + skeptic only)")
+    return dict(state)

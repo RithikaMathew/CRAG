@@ -777,10 +777,16 @@ def _parse_nl_corrections(text: str) -> dict:
             break
 
     # ── oneway ───────────────────────────────────────────────────────────────
-    if _re.search(r"one[\s\-]?way", t):
-        corrections["oneway"] = "yes"
-    elif _re.search(r"two[\s\-]?way|bidirectional|both\s+direction", t):
+    # Two-way/bidirectional patterns are checked FIRST and win outright. This
+    # matters when the correction text quotes OSM's (wrong) claim inline, e.g.
+    # "OSM says oneway:yes but this is incorrect, it's two-way" — the literal
+    # substring "one way" appears in that sentence even though the user's
+    # actual correction is two-way. Checking two-way first means an explicit
+    # two-way statement always overrides an incidental "one way" substring.
+    if _re.search(r"two[\s\-]?way|bidirectional|both\s+direction", t):
         corrections["oneway"] = "no"
+    elif _re.search(r"one[\s\-]?way", t):
+        corrections["oneway"] = "yes"
 
     # ── sidewalk width ───────────────────────────────────────────────────────
     sw_match = _re.search(
@@ -799,6 +805,158 @@ def _parse_nl_corrections(text: str) -> dict:
             corrections["median"] = med_match.group(1) or med_match.group(2)
 
     return corrections
+
+
+def _prompt_user_note(prompt: str) -> str:
+    """Notebook-safe prompt: prefer IPython kernel.input (Jupyter often EOFs on stdlib input())."""
+    import sys
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        from IPython import get_ipython
+        ip = get_ipython()
+        if ip is not None and getattr(ip, "kernel", None) is not None:
+            return ip.kernel.input(prompt)
+    except Exception:
+        pass
+    try:
+        return input(prompt)
+    except EOFError:
+        try:
+            from IPython import get_ipython
+            ip = get_ipython()
+            if ip is not None and getattr(ip, "kernel", None) is not None:
+                return ip.kernel.input(prompt)
+        except Exception:
+            pass
+        raise
+
+
+def _ensure_cross_section_element_ids(elements: list) -> list:
+    """Assign a fresh, position-based id to each cross-section element,
+    ALWAYS overwriting any existing id.
+
+    IDs are only meant to be stable within a single LLM-ops round-trip
+    (catalog -> operations -> apply). Elements can carry stale ids left
+    over from an earlier HITL round -- e.g. apply_hitl_corrections()
+    rebuilds the known-category elements fresh but preserves
+    non-known-category elements (bike lanes, turn lanes, buffers) as-is,
+    stale id and all. If those stale ids are left alone here, they can
+    collide with the freshly numbered elements (e.g. two different
+    elements both ending up as "elem-3"), which silently collapses one
+    of them when the ops-application step keys by id. Renumbering
+    unconditionally on every call closes that collision path. This
+    mirrors apply_cross_section_operations(), which already renumbers
+    unconditionally on its output side.
+    """
+    out = []
+    for i, elem in enumerate(elements or []):
+        row = dict(elem)
+        row["id"] = f"elem-{i + 1}"
+        out.append(row)
+    return out
+
+
+def _parse_cross_section_operations_llm(note: str, elements: list) -> list:
+    """Use the LLM to convert a freeform cross-section correction note into
+    structured add/edit/delete operations against the current element catalog.
+    Mirrors dual_hitl.py's _parse_issue_operations_llm for identified issues.
+    """
+    from dual_core import llm, log_token_usage
+    from dual_retrieval import _extract_json_payload, _llm_text
+    import json as _json
+
+    catalog = [
+        {"id": e["id"], "label": e.get("label", ""), "width_ft": e.get("width_ft")}
+        for e in elements
+    ]
+    prompt = (
+        "You are applying human corrections to a road cross-section's element list.\n\n"
+        f"CURRENT ELEMENTS (JSON):\n{_json.dumps(catalog, indent=2)}\n\n"
+        f"HUMAN NOTE:\n{note}\n\n"
+        "Return JSON ONLY — a list of operations, each object exactly:\n"
+        '{"op": "add"|"edit"|"delete", "id": "<element-id>", "fields": {"label": "...", '
+        '"width_ft": <number>}, "match_reason": "<why this element was chosen>"}\n\n'
+        "Rules:\n"
+        "- op=add: id may be omitted; fields must include label and width_ft.\n"
+        "- op=edit: id must reference an existing element; fields contains ONLY changed keys "
+        "(label and/or width_ft).\n"
+        "- op=delete: id must reference an existing element.\n"
+        "- Only emit an operation for something the note actually addresses — do not restate "
+        "or modify elements the note doesn't mention.\n"
+        "- Do NOT return a full rewritten element list — operations only. Return an empty list "
+        "if the note doesn't describe any element-level change.\n"
+        'Example: [{"op":"edit","id":"elem-3","fields":{"width_ft":6.0},'
+        '"match_reason":"note says widen the bike lane to 6 ft"}]'
+    )
+    log_token_usage("cross_section_hitl_ops", prompt, max_context=60000)
+    resp = _llm_text(llm.invoke(prompt))
+    parsed = _extract_json_payload(resp)
+    if isinstance(parsed, dict) and "operations" in parsed:
+        parsed = parsed["operations"]
+    if not isinstance(parsed, list):
+        raise ValueError("LLM did not return a JSON list of operations.")
+    return [op for op in parsed if isinstance(op, dict)]
+
+
+def apply_cross_section_operations(elements: list, operations: list):
+    """Apply add/edit/delete ops to a cross-section element list; return
+    (updated_elements, warnings). Mirrors dual_hitl_issues.py's
+    apply_identified_issue_operations for identified issues.
+    """
+    current = {e["id"]: dict(e) for e in _ensure_cross_section_element_ids(elements)}
+    warnings = []
+    for n, op in enumerate(operations or [], start=1):
+        kind = (op.get("op") or "").strip().lower()
+        if kind not in ("add", "edit", "delete"):
+            warnings.append(f"Op {n}: unknown op '{kind}' — skipped.")
+            continue
+        if kind == "add":
+            fields = op.get("fields") or {}
+            label = (fields.get("label") or "").strip()
+            width_ft = fields.get("width_ft")
+            if not label or width_ft is None:
+                warnings.append(f"Op {n}: add missing label/width_ft — skipped.")
+                continue
+            try:
+                width_ft = float(width_ft)
+            except (TypeError, ValueError):
+                warnings.append(f"Op {n}: add has non-numeric width_ft — skipped.")
+                continue
+            new_id = (op.get("id") or f"elem-{len(current) + 1}").strip()
+            while new_id in current:
+                new_id = f"{new_id}-new"
+            current[new_id] = {"id": new_id, "label": label, "width_ft": width_ft, "source": "hitl"}
+            continue
+        target_id = (op.get("id") or "").strip()
+        if not target_id or target_id not in current:
+            warnings.append(f"Op {n}: {kind} references unknown id '{target_id}' — skipped.")
+            continue
+        if kind == "delete":
+            del current[target_id]
+            continue
+        fields = op.get("fields") or {}
+        if not fields:
+            warnings.append(f"Op {n}: edit on '{target_id}' has no fields — skipped.")
+            continue
+        reason = (op.get("match_reason") or "").strip()
+        if reason:
+            print(f"  [CrossSectionHITL] edit '{target_id}' — matched because: {reason}")
+        if "label" in fields and fields["label"] is not None:
+            current[target_id]["label"] = str(fields["label"]).strip()
+        if "width_ft" in fields and fields["width_ft"] is not None:
+            try:
+                current[target_id]["width_ft"] = float(fields["width_ft"])
+            except (TypeError, ValueError):
+                warnings.append(f"Op {n}: edit on '{target_id}' has non-numeric width_ft — field ignored.")
+        current[target_id]["source"] = "hitl"
+    ordered = list(current.values())
+    renumbered = []
+    for i, item in enumerate(ordered, start=1):
+        row = dict(item)
+        row["id"] = f"elem-{i}"
+        renumbered.append(row)
+    return renumbered, warnings
 
 
 def hitl_confirm_cross_section(cross_section: dict, osm_data: dict) -> dict:
@@ -822,6 +980,8 @@ def hitl_confirm_cross_section(cross_section: dict, osm_data: dict) -> dict:
         ``cross_section["source"]`` set to ``"hitl_confirmed"`` or
         ``"hitl_corrected"``.
     """
+    import os
+
     print("\n" + "=" * 72)
     print("  CROSS-SECTION REVIEW — CONFIRM BEFORE ALTERNATIVES ARE GENERATED")
     print("=" * 72)
@@ -838,93 +998,230 @@ def hitl_confirm_cross_section(cross_section: dict, osm_data: dict) -> dict:
     print(f"  {'Element':<28} {'Width (ft)':>10}  {'Source'}")
     print(f"  {'-'*28} {'-'*10}  {'-'*22}")
     for elem in cross_section.get("elements", []):
-        print(f"  {elem['label']:<28} {elem['width_ft']:>10.1f}  {elem.get('source','?')}")
-    total_ft = sum(e["width_ft"] for e in cross_section.get("elements", []))
-    print(f"\n  ROW total : {total_ft:.1f} ft")
-    print()
-
-    if cross_section.get("direction_conflict_unresolved"):
-        print("  " + "!" * 68)
-        print("  ⚠ DIRECTION CONFLICT — MUST BE RESOLVED BEFORE CONTINUING")
-        print("  " + "!" * 68)
-        print("  OSM says this road is ONE-WAY.")
-        print("  The vision description contains two-way markings (e.g. double")
-        print("  yellow centerline or opposing-direction language).")
-        print()
-        print("  You MUST include 'oneway=yes' or 'oneway=no' in your correction")
-        print("  below to resolve this before the cross-section can be confirmed.")
-        print()
-
-    print("  If CORRECT   → press Enter to continue.")
-    print("  If WRONG     → type corrections as key=value pairs, then Enter.")
-    print("  Supported keys:")
-    print("    lanes=<int>          total through-lane count")
-    print("    oneway=<yes|no>      road directionality")
-    print("    lane_width=<float>   width in ft applied to ALL travel lanes")
-    print("    sidewalk=<float>     sidewalk width ft (both sides)")
-    print("    parking=<float>      parking lane width ft (0 to remove)")
-    print("    median=<float>       median width ft (0 to remove)")
-    print("  Example: lanes=4 oneway=yes lane_width=10.5 sidewalk=11 parking=8")
-    print()
-
-    user_input = input("  Your input (or Enter to confirm): ").strip()
-
-    if not user_input:
-        cross_section["source"] = "hitl_confirmed"
-        total_ft = sum(e["width_ft"] for e in cross_section.get("elements", []))
-        if total_ft > 0:
-            cross_section["confirmed_row_ft"] = total_ft
-        print("\n  ✓ Cross-section confirmed.")
-    else:
-        full_geom = parse_nl_cross_section_geometry(user_input)
-        if full_geom and full_geom.get("elements"):
-            cross_section = dict(cross_section)
-            cross_section.update(full_geom)
-            cross_section["source"] = "hitl_corrected"
-            print(f"  [NL parse] Applied full geometry ({len(full_geom['elements'])} elements).")
+        if elem.get("width_ft") is None:
+            print(f"  {elem['label']:<28} {'⚠ UNLABELED':>10}  {elem.get('source','?')}")
         else:
-            corrections = {}
-            for token in user_input.split():
-                if "=" in token:
-                    k, v = token.split("=", 1)
-                    corrections[k.strip().lower()] = v.strip().lower()
-            if not corrections:
-                corrections = _parse_nl_corrections(user_input)
-                if corrections:
+            print(f"  {elem['label']:<28} {elem['width_ft']:>10.1f}  {elem.get('source','?')}")
+    _labeled_initial = [e for e in cross_section.get("elements", []) if e.get("width_ft") is not None]
+    total_ft = sum(e["width_ft"] for e in _labeled_initial)
+    print(f"\n  ROW total : {total_ft:.1f} ft" + (
+        f"  ({len(cross_section.get('elements', [])) - len(_labeled_initial)} element(s) unlabeled, not counted)"
+        if len(_labeled_initial) < len(cross_section.get("elements", [])) else ""
+    ))
+    print()
+
+    if os.environ.get("HITL_NONINTERACTIVE") == "1":
+        print("  ✓ Cross-section auto-confirmed (non-interactive mode).")
+        print("=" * 72 + "\n")
+        cross_section.setdefault("source", "hitl_confirmed")
+        return cross_section
+
+    # NOTE: directionality is now checked live against cross_section.get("oneway")
+    # each iteration (see the `elif` below) rather than cached once before the
+    # loop starts. The loop can now `continue` after a correction is applied
+    # instead of always breaking (see the corrections-apply branch further
+    # down), so a cached pre-loop snapshot would go stale the moment a
+    # correction sets oneway and falsely keep showing the "NOT YET CONFIRMED"
+    # warning on the next pass.
+
+    while True:
+        if cross_section.get("direction_conflict_unresolved"):
+            print("  " + "!" * 68)
+            print("  ⚠ DIRECTION CONFLICT — MUST BE RESOLVED BEFORE CONTINUING")
+            print("  " + "!" * 68)
+            print("  OSM says this road is ONE-WAY.")
+            print("  The vision description contains two-way markings (e.g. double")
+            print("  yellow centerline or opposing-direction language).")
+            print()
+            print("  You MUST include 'oneway=yes' or 'oneway=no' in your correction")
+            print("  below to resolve this before the cross-section can be confirmed.")
+            print()
+        elif cross_section.get("oneway") is None:
+            oneway_label = "ONE-WAY" if str((osm_data or {}).get("oneway", "")).lower() == "yes" else "TWO-WAY"
+            print("  ⚠ ⚠ ⚠  DIRECTIONALITY NOT YET CONFIRMED  ⚠ ⚠ ⚠")
+            print(f"  OSM says this road is: {oneway_label}")
+            print("  You MUST confirm or override directionality before proceeding.")
+            print("  Include  oneway=yes  or  oneway=no  in your corrections below.")
+            print()
+
+        print("  If CORRECT   → press Enter to continue.")
+        print("  If WRONG     → type corrections as key=value pairs, then Enter.")
+        print("  Supported keys:")
+        print("    lanes=<int>          total through-lane count")
+        print("    oneway=<yes|no>      road directionality")
+        print("    lane_width=<float>   width in ft applied to ALL travel lanes")
+        print("    sidewalk=<float>     sidewalk width ft (both sides)")
+        print("    parking=<float>      parking lane width ft (0 to remove)")
+        print("    median=<float>       median width ft (0 to remove)")
+        print("  Example: lanes=4 oneway=yes lane_width=10.5 sidewalk=11 parking=8")
+        print("  Or describe element-level changes in plain English, e.g.:")
+        print("    'widen the bike lane to 6 ft', 'remove the left turn lane',")
+        print("    'add a 5 ft buffer between parking and the bike lane'")
+        print()
+
+        try:
+            user_input = _prompt_user_note("  Your input (or Enter to confirm): ").strip()
+        except EOFError:
+            user_input = ""
+
+        # Parse corrections
+        corrections = {}
+        unrecognized_tokens = []
+        full_geom = None
+        _llm_ops_note = None
+        if user_input:
+            full_geom = parse_nl_cross_section_geometry(user_input)
+            if not (full_geom and full_geom.get("elements")):
+                _KNOWN_CORRECTION_KEYS = {
+                    "lanes", "oneway", "lane_width", "sidewalk", "parking",
+                    "median", "row_ft",
+                }
+                for token in user_input.split():
+                    if "=" in token:
+                        k, v = token.split("=", 1)
+                        k = k.strip().lower()
+                        if k in _KNOWN_CORRECTION_KEYS:
+                            corrections[k] = v.strip().lower()
+                        else:
+                            unrecognized_tokens.append(f"{k}={v.strip()}")
+                if unrecognized_tokens:
                     print(
-                        "  [NL parse] Interpreted as: "
-                        + ", ".join(f"{k}={v}" for k, v in corrections.items())
+                        "  ⚠ [CrossSectionHITL] Unrecognized key=value token(s), not silently "
+                        "dropped — routing to LLM element-op parsing instead: "
+                        + ", ".join(unrecognized_tokens)
                     )
-                else:
-                    print("  [NL parse] Could not interpret input — no changes applied.")
-            if corrections:
-                cross_section = apply_hitl_corrections(cross_section, osm_data or {}, corrections)
-                cross_section["source"] = "hitl_corrected"
-        new_total = sum(e["width_ft"] for e in cross_section.get("elements", []))
-        cross_section["confirmed_row_ft"] = new_total
-        print(f"\n  ✓ Corrections applied.")
-        print(f"    New ROW total : {new_total:.1f} ft")
-        print(f"    New elements  :")
-        for elem in cross_section.get("elements", []):
-            print(f"      {elem['label']:<28} {elem['width_ft']:>6.1f} ft")
+                if not corrections and not unrecognized_tokens:
+                    corrections = _parse_nl_corrections(user_input)
+                if not corrections or unrecognized_tokens:
+                    # Freeform prose, or key=value tokens outside the six scalar
+                    # categories (e.g. bike lanes, turn lanes) — resolve via
+                    # LLM-structured add/edit/delete ops against the actual
+                    # element catalog instead of silently dropping the input.
+                    _llm_ops_note = user_input
 
-    if cross_section.get("direction_conflict_unresolved"):
-        # Only clear the flag if the human's input actually resolved directionality
-        # (either an explicit oneway=<yes|no> correction, or full NL-parsed geometry
-        # that included its own oneway value). Previously nothing checked this, so
-        # pressing Enter to "confirm" — or supplying unrelated corrections like
-        # lane_width= — silently left the conflict unresolved while the screen
-        # reported success either way. Re-prompt instead of proceeding silently.
-        if cross_section.get("oneway") is not None:
-            cross_section["direction_conflict_unresolved"] = False
-            print("  ✓ Direction conflict resolved: oneway="
-                  f"{cross_section['oneway']}")
-        else:
-            print("  " + "!" * 68)
-            print("  ⚠ Direction conflict is STILL UNRESOLVED.")
+        # Enforce directionality check
+        # Either the user provided oneway=yes/no in corrections, or full_geom had it,
+        # or directionality was already confirmed, or the user pressed Enter
+        # and we can accept the OSM default if available.
+        _user_set_oneway = "oneway" in corrections or (full_geom and "oneway" in full_geom)
+
+        # NOTE: gate is a live check against cross_section.get("oneway") rather
+        # than the old cached _oneway_confirmed variable. That variable was only
+        # ever set True inside the bare-Enter/OSM-default branch below -- if a
+        # user instead set oneway explicitly via a typed correction, the cached
+        # flag never got updated, so with the loop now able to `continue` (see
+        # the corrections-apply restructure) the NEXT iteration would wrongly
+        # re-trigger this "Directionality is REQUIRED" gate even though
+        # cross_section already had oneway set from the prior pass.
+        if cross_section.get("oneway") is None and not _user_set_oneway and not cross_section.get("direction_conflict_unresolved"):
+            # Accept OSM default on bare Enter if it exists
+            _osm_oneway_raw = str((osm_data or {}).get("oneway", "")).strip().lower()
+            if not user_input and _osm_oneway_raw in ("yes", "no"):
+                corrections["oneway"] = _osm_oneway_raw
+                oneway_label = "ONE-WAY" if _osm_oneway_raw == "yes" else "TWO-WAY"
+                print(f"\n  ✓ Directionality confirmed as {oneway_label} (accepted OSM default).")
+            else:
+                print("\n  ⚠ Directionality is REQUIRED. Please type oneway=yes or oneway=no.")
+                print("=" * 72 + "\n")
+                continue
+
+        # If we have a direction conflict and it was not resolved, warn and continue
+        if cross_section.get("direction_conflict_unresolved") and not _user_set_oneway:
+            print("\n  ⚠ Direction conflict is STILL UNRESOLVED.")
             print("  Re-enter your correction and include oneway=yes or oneway=no.")
-            print("  " + "!" * 68)
-            return hitl_confirm_cross_section(cross_section, osm_data)
+            print("=" * 72 + "\n")
+            continue
+
+        # Apply corrections/geometry
+        if user_input:
+            if full_geom and full_geom.get("elements"):
+                cross_section = dict(cross_section)
+                cross_section.update(full_geom)
+                cross_section["source"] = "hitl_corrected"
+                print(f"  [NL parse] Applied full geometry ({len(full_geom['elements'])} elements).")
+            else:
+                if corrections:
+                    cross_section = apply_hitl_corrections(cross_section, osm_data or {}, corrections)
+                    cross_section["source"] = "hitl_corrected"
+                if _llm_ops_note:
+                    try:
+                        elements_with_ids = _ensure_cross_section_element_ids(cross_section.get("elements", []))
+                        operations = _parse_cross_section_operations_llm(_llm_ops_note, elements_with_ids)
+                        if operations:
+                            new_elements, op_warnings = apply_cross_section_operations(elements_with_ids, operations)
+                            for w in op_warnings:
+                                print(f"  [CrossSectionHITL] ⚠ {w}")
+                            cross_section = dict(cross_section)
+                            cross_section["elements"] = new_elements
+                            cross_section["source"] = "hitl_corrected"
+                            print(f"  [CrossSectionHITL] ✓ Applied {len(operations)} element-level operation(s) from your note.")
+                        else:
+                            print("  [CrossSectionHITL] LLM found no element-level operations to apply.")
+                    except Exception as exc:
+                        print(f"  [CrossSectionHITL] ⚠ LLM-based element op parsing failed ({exc}).")
+                if not corrections and not _llm_ops_note:
+                    print("  [NL parse] Could not interpret input — no changes applied.")
+
+            _labeled_elements = [e for e in cross_section.get("elements", []) if e.get("width_ft") is not None]
+            _unlabeled_elements = [e for e in cross_section.get("elements", []) if e.get("width_ft") is None]
+            new_total = sum(e["width_ft"] for e in _labeled_elements)
+            cross_section["confirmed_row_ft"] = new_total
+            print(f"\n  ✓ Corrections applied.")
+            print(f"    New ROW total : {new_total:.1f} ft" + (
+                f"  ({len(_unlabeled_elements)} element(s) still unlabeled, not counted)"
+                if _unlabeled_elements else ""
+            ))
+            print(f"    New elements  :")
+            for elem in cross_section.get("elements", []):
+                if elem.get("width_ft") is None:
+                    print(f"      {elem['label']:<28} ⚠ WIDTH NOT LABELED")
+                else:
+                    print(f"      {elem['label']:<28} {elem['width_ft']:>6.1f} ft")
+
+            # Loop back instead of auto-confirming. A typed correction must not
+            # silently finalize the cross-section -- the reviewer needs to see
+            # the applied result (printed above) and explicitly press Enter (or
+            # type a further correction) before it locks in. Previously this fell
+            # straight through to the shared `break` below regardless of
+            # user_input, so any correction -- even a garbled one the parser
+            # could not interpret -- ended the review immediately with no chance
+            # to confirm or retry.
+            if cross_section.get("direction_conflict_unresolved"):
+                if cross_section.get("oneway") is not None:
+                    cross_section["direction_conflict_unresolved"] = False
+                    print(f"  ✓ Direction conflict resolved: oneway={cross_section['oneway']}")
+            print("\n  ↻ Review the updated cross-section above, then press Enter to")
+            print("  confirm, or type another correction.")
+            continue
+        else:
+            if not corrections:
+                cross_section["source"] = "hitl_confirmed"
+                _labeled_confirm = [e for e in cross_section.get("elements", []) if e.get("width_ft") is not None]
+                _unlabeled_confirm = [e for e in cross_section.get("elements", []) if e.get("width_ft") is None]
+                total_ft = sum(e["width_ft"] for e in _labeled_confirm)
+                # Always set confirmed_row_ft (even 0), matching the sibling
+                # "corrections applied" branch above — previously this only
+                # set it when total_ft > 0, silently leaving confirmed_row_ft
+                # unset (possibly stale from a prior state) whenever every
+                # element was unlabeled, with no visible warning to the
+                # reviewer.
+                cross_section["confirmed_row_ft"] = total_ft
+                print(f"\n  ✓ Cross-section confirmed. ROW total: {total_ft:.1f} ft" + (
+                    f"  ⚠ {len(_unlabeled_confirm)} element(s) unlabeled, not counted"
+                    if _unlabeled_confirm else ""
+                ))
+            else:
+                # Apply the accepted OSM default corrections if any
+                cross_section = apply_hitl_corrections(cross_section, osm_data or {}, corrections)
+                cross_section["source"] = "hitl_confirmed"
+
+        # Resolve conflict flag if resolved
+        if cross_section.get("direction_conflict_unresolved"):
+            if cross_section.get("oneway") is not None:
+                cross_section["direction_conflict_unresolved"] = False
+                print(f"  ✓ Direction conflict resolved: oneway={cross_section['oneway']}")
+
+        break
 
     print("=" * 72 + "\n")
     return cross_section
@@ -932,7 +1229,8 @@ def hitl_confirm_cross_section(cross_section: dict, osm_data: dict) -> dict:
 
 def apply_hitl_corrections(cross_section: dict, osm_data: dict,
                             corrections: dict) -> dict:
-    """Rebuild the cross-section from scratch using user-supplied corrections.
+    """Rebuild the six known-category elements from user-supplied corrections;
+    preserve everything else untouched.
 
     Supported correction keys (all optional — unspecified keys fall back to the
     value already parsed from the diagram / OSM):
@@ -943,6 +1241,12 @@ def apply_hitl_corrections(cross_section: dict, osm_data: dict,
       parking      — float (ft): both parking lanes set to this width; 0 removes them
       median       — float (ft): centre median set to this width; 0 removes it
 
+    Elements whose label does NOT match travel lane / sidewalk / parking /
+    median (e.g. bike lanes, turn lanes, buffers, transit lanes, flex zones)
+    are preserved as-is. Only the six known categories above are ever rebuilt
+    or removed — this function never silently discards an element type it
+    doesn't recognize.
+
     After rebuilding, ``osm_data["lanes"]`` and ``osm_data["oneway"]`` are
     updated so downstream pipeline steps see the corrected values.
     """
@@ -952,7 +1256,16 @@ def apply_hitl_corrections(cross_section: dict, osm_data: dict,
                 return e["width_ft"]
         return None
 
+    _KNOWN_CATEGORY_KEYWORDS = ("travel lane", "sidewalk", "parking", "median")
+
+    def _is_known_category(label: str) -> bool:
+        low = (label or "").lower()
+        return any(kw in low for kw in _KNOWN_CATEGORY_KEYWORDS)
+
     existing_elements = cross_section.get("elements") or []
+    preserved_elements = [
+        e for e in existing_elements if not _is_known_category(e.get("label", ""))
+    ]
     existing_lanes = sum(
         1 for e in existing_elements if "travel lane" in e["label"].lower()
     )
@@ -964,39 +1277,90 @@ def apply_hitl_corrections(cross_section: dict, osm_data: dict,
     else:
         lane_count = int(osm_data.get("lane_count") or 2)
 
+    # No fabricated fallbacks: an element with an unknown width stays
+    # unknown (width_ft=None) rather than being replaced with a guessed
+    # number (previously 10.5 / 11.0 ft here). Presence (does this element
+    # exist at all) and measurement (what is its width) are tracked as two
+    # separate questions via _has_element() / _first_width() below, since
+    # "no parking lane exists" and "a parking lane exists but its width
+    # was not labeled" are different facts and must not collapse to the
+    # same value.
+    def _has_element(label_substr):
+        return any(
+            label_substr in e["label"].lower()
+            for e in cross_section.get("elements", [])
+        )
+
     lane_width = (
         float(corrections["lane_width"]) if "lane_width" in corrections
-        else (_first_width("lane") or 10.5)
+        else _first_width("travel lane")
     )
     sw_width = (
         float(corrections["sidewalk"]) if "sidewalk" in corrections
-        else (_first_width("sidewalk") or 11.0)
+        else _first_width("sidewalk")
     )
     if "parking" in corrections:
         pk_width = float(corrections["parking"])
-    elif _first_width("parking") is not None:
+        has_parking = pk_width > 0
+    elif _has_element("parking"):
         pk_width = _first_width("parking")
+        has_parking = True
     else:
-        pk_width = 0.0
+        pk_width = None
+        has_parking = False
     if "median" in corrections:
         median_width = float(corrections["median"])
-    elif _first_width("median") is not None:
+        has_median = median_width > 0
+    elif _has_element("median"):
         median_width = _first_width("median")
+        has_median = True
     else:
-        median_width = 0.0
+        median_width = None
+        has_median = False
     if "row_ft" in corrections and "lane_width" not in corrections and lane_count > 0:
-        try:
-            target_row = float(corrections["row_ft"])
-            fixed_width = (2 * sw_width) + (2 * pk_width if pk_width > 0 else 0) + median_width
-            derived_lane_width = (target_row - fixed_width) / lane_count
-            if derived_lane_width > 0:
-                lane_width = derived_lane_width
-                print(
-                    f"  [NL parse] Derived lane_width={lane_width:.2f} ft from "
-                    f"confirmed ROW {target_row:.1f} ft and surrounding elements."
+        _missing_for_derivation = []
+        if sw_width is None:
+            _missing_for_derivation.append("sidewalk width")
+        if has_parking and pk_width is None:
+            _missing_for_derivation.append("parking width")
+        if has_median and median_width is None:
+            _missing_for_derivation.append("median width")
+        if _missing_for_derivation:
+            # Loud failure instead of a silent pass: previously any
+            # TypeError from doing arithmetic on a None width here was
+            # swallowed, so a row_ft correction could silently fail to
+            # derive lane_width with zero explanation to the reviewer.
+            print(
+                f"  [NL parse] ⚠ Cannot derive lane_width from confirmed ROW "
+                f"{corrections['row_ft']} ft — missing known value(s) for: "
+                f"{', '.join(_missing_for_derivation)}. Provide these explicitly "
+                f"(e.g. sidewalk=<ft>) or set lane_width directly."
+            )
+        else:
+            try:
+                target_row = float(corrections["row_ft"])
+                preserved_total = sum(
+                    e["width_ft"] for e in preserved_elements if e.get("width_ft") is not None
                 )
-        except (TypeError, ValueError):
-            pass
+                fixed_width = (
+                    (2 * sw_width) + (2 * pk_width if has_parking else 0)
+                    + (median_width if has_median else 0) + preserved_total
+                )
+                derived_lane_width = (target_row - fixed_width) / lane_count
+                if derived_lane_width > 0:
+                    lane_width = derived_lane_width
+                    print(
+                        f"  [NL parse] Derived lane_width={lane_width:.2f} ft from "
+                        f"confirmed ROW {target_row:.1f} ft and surrounding elements "
+                        f"(including {len(preserved_elements)} preserved element(s))."
+                    )
+                else:
+                    print(
+                        f"  [NL parse] ⚠ Derived lane_width would be non-positive "
+                        f"({derived_lane_width:.2f} ft) — not applied."
+                    )
+            except (TypeError, ValueError) as exc:
+                print(f"  [NL parse] ⚠ Could not derive lane_width from confirmed ROW ({exc}).")
 
     # Propagate directionality correction to osm_data for downstream use
     if "oneway" in corrections:
@@ -1004,22 +1368,82 @@ def apply_hitl_corrections(cross_section: dict, osm_data: dict,
     if "lanes" in corrections:
         osm_data["lane_count"] = str(lane_count)
 
+    # Rebuilt values are queued per category (in left-then-right / lane-order),
+    # then re-inserted at each known-category element's ORIGINAL position in
+    # existing_elements — this preserves true left-to-right physical layout
+    # instead of grouping all sidewalks/parking/lanes together and dumping
+    # preserved elements (bike lanes, turn lanes, buffers) at the end, which
+    # is what this function did previously regardless of where they actually
+    # sat in the cross-section.
+    _rebuilt_queues = {
+        "sidewalk": [
+            {"label": "Left Sidewalk", "width_ft": sw_width, "source": "hitl"},
+            {"label": "Right Sidewalk", "width_ft": sw_width, "source": "hitl"},
+        ],
+        "parking": (
+            [
+                {"label": "Left Parking", "width_ft": pk_width, "source": "hitl"},
+                {"label": "Right Parking", "width_ft": pk_width, "source": "hitl"},
+            ] if has_parking else []
+        ),
+        "travel lane": [
+            {"label": f"Travel Lane {i+1}", "width_ft": lane_width, "source": "hitl"}
+            for i in range(lane_count)
+        ],
+        "median": (
+            [{"label": "Median", "width_ft": median_width, "source": "hitl"}] if has_median else []
+        ),
+    }
+
+    def _category_key(label):
+        low = (label or "").lower()
+        if "travel lane" in low:
+            return "travel lane"
+        if "sidewalk" in low:
+            return "sidewalk"
+        if "parking" in low:
+            return "parking"
+        if "median" in low:
+            return "median"
+        return None
+
     elements = []
-    elements.append({"label": "Left Sidewalk",  "width_ft": sw_width,   "source": "hitl"})
-    if pk_width > 0:
-        elements.append({"label": "Left Parking", "width_ft": pk_width, "source": "hitl"})
-    for i in range(lane_count):
-        elements.append({"label": f"Travel Lane {i+1}", "width_ft": lane_width, "source": "hitl"})
-    if median_width > 0:
-        elements.append({"label": "Median", "width_ft": median_width, "source": "hitl"})
-    if pk_width > 0:
-        elements.append({"label": "Right Parking", "width_ft": pk_width, "source": "hitl"})
-    elements.append({"label": "Right Sidewalk", "width_ft": sw_width, "source": "hitl"})
+    _kept_in_place = []
+    for e in existing_elements:
+        key = _category_key(e.get("label", ""))
+        if key is None:
+            elements.append(e)  # preserved element — stays at its original position
+            _kept_in_place.append(e.get("label", "?"))
+        else:
+            queue = _rebuilt_queues.get(key)
+            if queue:
+                elements.append(queue.pop(0))
+            # else: this category now has zero elements (e.g. parking removed
+            # via corrections) — original slot is dropped, not silently kept.
+
+    if _kept_in_place:
+        print(
+            f"  [HITL] Kept {len(_kept_in_place)} element(s) outside known "
+            f"correction categories at their original position: "
+            + ", ".join(_kept_in_place)
+        )
+
+    # Any rebuilt items not consumed above (e.g. lane_count increased beyond
+    # the original travel-lane count) have no original slot to reuse — append
+    # them, loudly, rather than dropping them silently.
+    for key, queue in _rebuilt_queues.items():
+        if queue:
+            print(
+                f"  [HITL] ⚠ Added {len(queue)} new '{key}' element(s) with no "
+                f"original position (e.g. lane count increased) — appended at end."
+            )
+            elements.extend(queue)
 
     cross_section = dict(cross_section)   # shallow copy — don't mutate caller's dict
     cross_section["elements"] = elements
     cross_section["source"]   = "hitl_corrected"
-    cross_section["confirmed_row_ft"] = round(sum(e["width_ft"] for e in elements), 2)
+    _labeled_for_sum = [e for e in elements if e.get("width_ft") is not None]
+    cross_section["confirmed_row_ft"] = round(sum(e["width_ft"] for e in _labeled_for_sum), 2)
     cross_section["lane_count"] = lane_count
     if "oneway" in corrections:
         cross_section["oneway"] = str(corrections["oneway"]).strip().lower() in ("yes", "true", "1")
@@ -1048,8 +1472,10 @@ def validate_element_units(elements: list) -> list:
     """
     warnings = []
     for e in elements:
-        w = e.get("width_ft", 0)
+        w = e.get("width_ft")
         label = e.get("label", "?")
+        if w is None:
+            continue  # unlabeled element (width_unlabeled=True) -- nothing to unit-check yet
         if w <= 0:
             warnings.append(
                 f"Element '{label}' has width {w} ft — must be > 0. "
@@ -1178,6 +1604,68 @@ def infer_vision_cross_section_hints(vision_desc: str) -> dict:
     }
 
 
+SUGGESTED_ELEMENT_TYPES = (
+    "sidewalk", "bike_lane", "travel_lane", "parking", "median",
+    "turn_lane", "buffer", "transit_lane", "shoulder",
+)
+# This is a SUGGESTED vocabulary, not a restriction. _infer_element_type()
+# falls back to "other" (preserving the original label verbatim) for
+# anything that doesn't match -- new element types the vision model names
+# (loading_zone, flex_zone, planting_strip, etc.) are never dropped or
+# forced into an existing bucket.
+
+
+def _infer_element_type(label: str) -> str:
+    l = (label or "").lower()
+    if "sidewalk" in l:
+        return "sidewalk"
+    if "bike" in l or "cycle" in l:
+        return "bike_lane"
+    if "turn lane" in l:
+        return "turn_lane"
+    if "travel lane" in l or "through lane" in l:
+        return "travel_lane"
+    if "transit" in l or "bus lane" in l:
+        return "transit_lane"
+    if "parking" in l:
+        return "parking"
+    if "median" in l:
+        return "median"
+    if "buffer" in l or "furniture" in l:
+        return "buffer"
+    if "shoulder" in l:
+        return "shoulder"
+    return "other"
+
+
+def _infer_element_side(label: str):
+    l = (label or "").lower()
+    if l.startswith("left"):
+        return "left"
+    if l.startswith("right"):
+        return "right"
+    return None
+
+
+def tag_cross_section_elements(elements: list) -> list:
+    """Add id/type/side to elements without altering label/width_ft.
+
+    Purely additive -- existing consumers reading 'label'/'width_ft' are
+    unaffected. New consumers should switch to 'type' for robust matching
+    instead of ad-hoc substring checks on 'label'.
+    """
+    tagged = []
+    for i, el in enumerate(elements or [], start=1):
+        row = dict(el)
+        row.setdefault("id", f"elem-{i}")
+        if "type" not in row:
+            row["type"] = _infer_element_type(row.get("label", ""))
+        if "side" not in row:
+            row["side"] = _infer_element_side(row.get("label", ""))
+        tagged.append(row)
+    return tagged
+
+
 def parse_cross_section_from_vision(vision_desc: str) -> dict:
     """Parse the structured [CROSS-SECTION EXTRACTION] block from vision_desc.
 
@@ -1207,13 +1695,62 @@ def parse_cross_section_from_vision(vision_desc: str) -> dict:
     # Collect all lines up to the next bracketed section header or end-of-string.
     # Do NOT stop on blank lines — the block contains blank lines between the
     # prose intro and the actual element table.
-    element_lines = []
-    for line in block.splitlines():
-        stripped = line.strip()
-        # A new bracketed section starts the next block — stop here
-        if stripped.startswith("[") and stripped.endswith("]"):
-            break
-        element_lines.append(stripped)
+    # The vision block often contains recap/detail sub-sections after the
+    # real element table — "Median / central separator:" (restates the
+    # center turn lane's width as a bare "Width: 10'" line), and "Sidewalk,
+    # buffer, and cycling facility widths on each side:" -> "Left side:"/
+    # "Right side:" (restates sidewalk/buffer/bike-lane widths per side).
+    # These are attribute descriptions of elements already counted under
+    # "Elements across the section (left-to-right):", not new physical
+    # elements. Fed through unfiltered, they were previously parsed as
+    # standalone elements (a fake "Width" element, duplicate
+    # "Buffer"/"Sidewalk"/"Bike Lane" elements), inflating the element
+    # count and corrupting id-based element-op matching downstream (a
+    # stray "Width" element getting mis-matched to a real correction like
+    # "right parking width").
+    #
+    # Only collect lines nested under a top-level (non-indented) heading
+    # that names the actual element table; skip lines under any other
+    # top-level heading. If no such heading is found at all (a
+    # differently-phrased vision output), fall back to the old flat
+    # behavior so other formats aren't broken.
+    _ELEMENTS_HEADING_RE = _re.compile(
+        r"elements?\s+(across|in|of)\s+the\s+(cross[- ]?)?section|left[- ]to[- ]right",
+        _re.I,
+    )
+
+    def _collect_element_lines(lines):
+        collected = []
+        in_elements_section = True
+        seen_any_heading = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                break
+            indent = len(line) - len(line.lstrip(" "))
+            is_top_level_heading = indent == 0 and _re.match(
+                r"^[\*\-\•]\s+\*\*[^*]+\*\*", stripped
+            )
+            if is_top_level_heading:
+                seen_any_heading = True
+                in_elements_section = bool(_ELEMENTS_HEADING_RE.search(stripped))
+                continue
+            if seen_any_heading and not in_elements_section:
+                continue
+            collected.append(stripped)
+        return collected
+
+    element_lines = _collect_element_lines(block.splitlines())
+    if not element_lines:
+        # Heading-based filtering found nothing (no "Elements across the
+        # section" heading present in this vision output) — don't silently
+        # lose every element; fall back to the old flat, unfiltered scan.
+        element_lines = []
+        for line in block.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                break
+            element_lines.append(stripped)
 
     # Metadata / prose lines to skip (no dimensional data)
     _SKIP_PREFIXES = (
@@ -1246,6 +1783,12 @@ def parse_cross_section_from_vision(vision_desc: str) -> dict:
         ):
             lane_counter += 1
             label = f"Travel Lane {lane_counter}"
+        elif "turn lane" in raw_label or "turn-lane" in raw_label or "tsl" in raw_label:
+            # Must be checked BEFORE the median/center check below -- "center
+            # turn lane" contains "center" as a substring and was previously
+            # silently falling into the Median branch, mislabeling a turn
+            # lane as a median (same width, semantically wrong element type).
+            label = "Center Turn Lane"
         elif "median" in raw_label or "centre" in raw_label or "center" in raw_label:
             label = "Median"
         elif "buffer" in raw_label:
@@ -1262,15 +1805,38 @@ def parse_cross_section_from_vision(vision_desc: str) -> dict:
         s = _re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
         return s.strip()
 
-    _past_primary_table = False
     for raw_line in element_lines:
         raw_low = _raw_line_skip_key(raw_line)
         if any(raw_low.startswith(p) for p in _SKIP_PREFIXES):
-            if raw_low.startswith("number of"):
-                _past_primary_table = True
+            # Skip THIS line only -- previously a "number of ..." line set a
+            # one-way latch (_past_primary_table) that silently dropped every
+            # subsequent line for the rest of the block. Vision-model output
+            # order across a summary line and the element table isn't
+            # guaranteed, so that latch could silently discard real elements
+            # (bike lanes, turn lanes, etc.) appearing after a stray summary
+            # line. Skipping only the matched line removes that risk.
             continue
-        if _past_primary_table:
-            continue
+        # Detect "<label>: not labeled" / "unlabeled" / "n/a" / "unknown" /
+        # "not visible" lines BEFORE normalization -- _normalize_vision_cross_
+        # section_line() discards any colon-line with no digit after the colon,
+        # which previously made these elements vanish entirely (not just their
+        # width -- the whole element, including its existence, was lost). A
+        # real element the vision model saw but couldn't read a width for
+        # should survive with width_ft=None and a visible flag, so it (a)
+        # still shows up in the element list/count, and (b) prompts HITL to
+        # supply the missing width instead of the gap being silently invisible.
+        if ":" in raw_low:
+            _label_part, _rest_part = raw_low.split(":", 1)
+            _rest_part = _rest_part.strip()
+            if not _re.search(r"\d", _rest_part) and _re.search(
+                r"not\s+labell?ed|unlabell?ed|n/a|unknown|not\s+visible|not\s+specified",
+                _rest_part,
+            ):
+                _append_element(_label_part.strip(), None)
+                if elements:
+                    elements[-1]["width_unlabeled"] = True
+                    elements[-1]["source"] = "vision_cross_section_unlabeled"
+                continue
         line = _normalize_vision_cross_section_line(raw_line)
         if not line:
             continue
@@ -1330,9 +1896,20 @@ def parse_cross_section_from_vision(vision_desc: str) -> dict:
 
     if not elements:
         return {"elements": []}
+    elements = tag_cross_section_elements(elements)
+    _unlabeled_count = sum(1 for e in elements if e.get("width_unlabeled"))
+    if _unlabeled_count:
+        print(
+            f"  [CrossSection] {_unlabeled_count} element(s) parsed with no width "
+            f"given in the diagram (e.g. sidewalk marked 'not labeled') -- these "
+            f"are preserved in the element list and should be filled in at HITL "
+            f"review rather than treated as absent."
+        )
     return {
         "elements": elements,
         "source": "vision_cross_section",
         "lane_count": lane_counter,
-        "confirmed_row_ft": round(sum(e["width_ft"] for e in elements), 2),
+        "confirmed_row_ft": round(
+            sum(e["width_ft"] for e in elements if e.get("width_ft") is not None), 2
+        ),
     }

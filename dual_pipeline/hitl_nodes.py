@@ -12,7 +12,6 @@ from .state import (
 from dual_osm import (
     hitl_confirm_cross_section,
     parse_cross_section_from_vision,
-    infer_vision_cross_section_hints,
     validate_element_units,
     apply_hitl_corrections,
     _parse_nl_corrections,
@@ -275,31 +274,22 @@ def node_cross_section_hitl(state: PipelineState) -> PipelineState:
                 )
                 cross_section["lane_count_source"] = "vision_pending_hitl"
         else:
-            _vision_hints = infer_vision_cross_section_hints(vision_desc)
-            lane_count = int(
-                _vision_hints.get("lane_count")
-                or osm_data.get("lane_count")
-                or 2
+            # No osm_default fallback: fabricating sidewalk/lane/parking widths
+            # (previously hardcoded 11.0/8.0/10.5 ft here) when vision parsing
+            # found zero elements is exactly the kind of padded/fake output this
+            # pipeline must never produce. Fail loudly instead so the actual
+            # problem (vision node did not run, Gemini call failed, or vision_desc
+            # has no [CROSS-SECTION EXTRACTION] block) gets fixed rather than
+            # silently masked with invented numbers.
+            raise RuntimeError(
+                "[CrossSection] Vision parsing found no cross-section elements in "
+                "vision_desc. The OSM-default fabrication fallback has been "
+                "intentionally removed -- this pipeline does not invent lane, "
+                "sidewalk, or parking widths. Check whether the vision node "
+                "actually ran (e.g. USE_SAMPLE_VISION canned output, a failed "
+                "Gemini call, or a missing [CROSS-SECTION EXTRACTION] block in "
+                "vision_desc), fix the upstream cause, and re-run vision."
             )
-            has_parking = bool(
-                _vision_hints.get("has_parking")
-                or osm_data.get("parking_lane")
-                or osm_data.get("parking:lane:left")
-                or osm_data.get("parking:lane:right")
-                or osm_data.get("parking:lane:both")
-            )
-            elements = [{"label": "Left Sidewalk", "width_ft": 11.0, "source": "osm_default"}]
-            if has_parking:
-                elements.append({"label": "Left Parking", "width_ft": 8.0, "source": "osm_default"})
-            for i in range(lane_count):
-                elements.append({"label": f"Travel Lane {i+1}", "width_ft": 10.5, "source": "osm_default"})
-            if has_parking:
-                elements.append({"label": "Right Parking", "width_ft": 8.0, "source": "osm_default"})
-            elements.append({"label": "Right Sidewalk", "width_ft": 11.0, "source": "osm_default"})
-            cross_section = {"elements": elements, "source": "osm_default"}
-            print(f"  [CrossSection] No diagram parsed — built OSM-default geometry "
-                  f"({lane_count} lane(s){', parking' if has_parking else ', no parking assumed'}"
-                  f"{'; vision hints applied' if _vision_hints.get('has_parking') or _vision_hints.get('lane_count') else ''}).")
 
     unit_warnings = validate_element_units(cross_section.get("elements", []))
     if unit_warnings:
@@ -308,7 +298,9 @@ def node_cross_section_hitl(state: PipelineState) -> PipelineState:
             print(f"    • {w}")
         _METRES_THRESHOLD_FT = 30.0
         for e in cross_section.get("elements", []):
-            raw = e.get("width_ft", 0)
+            raw = e.get("width_ft")
+            if raw is None:
+                continue  # unlabeled element (width_unlabeled=True) -- nothing to unit-correct yet
             if raw > _METRES_THRESHOLD_FT:
                 e["width_ft"] = round(raw * 3.28084, 1)
                 print(f"    → Auto-corrected '{e['label']}': {raw} m → {e['width_ft']} ft")
@@ -317,15 +309,6 @@ def node_cross_section_hitl(state: PipelineState) -> PipelineState:
             print("  [CrossSection] ⚠ Some elements still look wrong after auto-correction — "
                   "manual HITL review recommended.")
 
-    osm_oneway = (osm_data.get("oneway") or "").strip().lower()
-    if osm_oneway == "yes":
-        cross_section["oneway"] = True
-        cross_section["oneway_source"] = "osm_authoritative"
-        print("  [CrossSection] ONE-WAY road (OSM) — bidirectional elements locked out.")
-    elif osm_oneway == "no":
-        cross_section["oneway"] = False
-        cross_section["oneway_source"] = "osm_authoritative"
-
     # ── Direction-conflict gate ───────────────────────────────────────────────
     # If vision_nodes injected a [DIRECTION CONFLICT] marker, the oneway flag
     # above was NOT set (the marker replaces the OSM override, not supplements
@@ -333,6 +316,14 @@ def node_cross_section_hitl(state: PipelineState) -> PipelineState:
     # resolve it before the cross-section is committed.
     _DIR_CONFLICT_PAT = re.compile(
         r"\[DIRECTION CONFLICT\s*[—–-]\s*HITL REQUIRED\]", re.I
+    )
+    # Strips the full block (not just the opening marker) once the conflict is
+    # resolved here, so it never rides into the immutable confirmed_state
+    # snapshot. Per design: by the time specialist prompts are built, HITL
+    # resolution is final — no unresolved-conflict language should reach them.
+    _DIR_CONFLICT_BLOCK_PAT = re.compile(
+        r"\n*\[DIRECTION CONFLICT\s*[—–-]\s*HITL REQUIRED\].*?\[END DIRECTION CONFLICT\]",
+        re.DOTALL | re.I,
     )
     if _DIR_CONFLICT_PAT.search(vision_desc):
         _conflict_q = (
@@ -375,6 +366,14 @@ def node_cross_section_hitl(state: PipelineState) -> PipelineState:
                 "resolve this. Forcing an interactive prompt despite HITL_AUTO_APPROVE."
             )
         cross_section = hitl_confirm_cross_section(cross_section, osm_data)
+        # FIX: hitl_confirm_cross_section resolves direction_conflict_unresolved
+        # on cross_section when the user confirms a direction, but the separate
+        # _conflict_mem entry added to `memory` above was never removed to match
+        # — meaning downstream prompts (e.g. roadway_engineer_observe) kept
+        # seeing "UNRESOLVED direction conflict... await HITL clarification"
+        # alongside the user's own confirmed correction, even after resolution.
+        if not cross_section.get("direction_conflict_unresolved") and cross_section.get("oneway") is not None:
+            memory = [m for m in memory if not m.startswith("UNRESOLVED direction conflict")]
 
         elements = cross_section.get("elements", [])
         state_updates: dict = {
@@ -382,7 +381,7 @@ def node_cross_section_hitl(state: PipelineState) -> PipelineState:
             "hitl_correction_memory": memory,
         }
         if elements:
-            total_ft = sum(e["width_ft"] for e in elements)
+            total_ft = sum(e["width_ft"] for e in elements if e.get("width_ft") is not None)
             lane_count = sum(
                 1 for e in elements
                 if "travel lane" in e.get("label", "").lower()
@@ -396,8 +395,9 @@ def node_cross_section_hitl(state: PipelineState) -> PipelineState:
 
         new_revision = bump_state_revision(state)
         updated_osm_data = state_updates.get("osm_data", state.get("osm_data") or {})
+        _resolved_vision_desc = _DIR_CONFLICT_BLOCK_PAT.sub("", state.get("vision_desc", ""))
         confirmed_snapshot = create_confirmed_state_snapshot(
-            vision_desc=state.get("vision_desc", ""),
+            vision_desc=_resolved_vision_desc,
             cross_section=cross_section,
             osm_data=updated_osm_data,
             revision=new_revision,
@@ -421,10 +421,15 @@ def node_cross_section_hitl(state: PipelineState) -> PipelineState:
     if osm_oneway == "yes":
         cross_section["oneway"] = True
         cross_section["oneway_source"] = "osm_authoritative"
-        print("  [CrossSection] ONE-WAY road (OSM) — bidirectional elements locked out.")
+        print("  [CrossSection] ONE-WAY directionality SET from OSM data "
+              "— bidirectional elements locked out. You will be asked to "
+              "confirm or correct this in the review prompt below.")
     elif osm_oneway == "no":
         cross_section["oneway"] = False
         cross_section["oneway_source"] = "osm_authoritative"
+        print("  [CrossSection] TWO-WAY directionality SET from OSM data "
+              "— you will be asked to confirm or correct this in the "
+              "review prompt below.")
 
     if auto_approve:
         print("  [CrossSection] HITL_AUTO_APPROVE=1 — skipping interactive confirmation.")
@@ -435,13 +440,14 @@ def node_cross_section_hitl(state: PipelineState) -> PipelineState:
     elements = cross_section.get("elements", [])
     state_updates = {}
     if elements:
-        total_ft = sum(e["width_ft"] for e in elements)
+        total_ft = sum(e["width_ft"] for e in elements if e.get("width_ft") is not None)
         lane_count = sum(
             1 for e in elements
             if "travel lane" in e.get("label", "").lower()
         )
         travel_total = sum(
-            e["width_ft"] for e in elements if "travel lane" in e.get("label", "").lower()
+            e["width_ft"] for e in elements
+            if "travel lane" in e.get("label", "").lower() and e.get("width_ft") is not None
         )
         if travel_total == 0 and any("travel lane" in e.get("label", "").lower() for e in elements):
             print("  [CrossSection] ⚠ Travel lane widths sum to 0 — likely a calculation bug. "
@@ -516,6 +522,7 @@ def node_identified_issues(state: PipelineState) -> PipelineState:
         correction_memory=state.get("hitl_correction_memory") or [],
         persona_evaluations_current=state.get("persona_evaluations_current") or {},
         typology=state.get("typology", ""),
+        community_context=state.get("community_context") or {},
     )
     from dual_hitl_issues import postprocess_identified_issues
     confirmed, questions = postprocess_identified_issues(
@@ -526,6 +533,9 @@ def node_identified_issues(state: PipelineState) -> PipelineState:
         correction_memory=state.get("hitl_correction_memory") or [],
         user_query=state.get("query", ""),
     )
+    _priority_rank = {"High": 0, "Medium": 1, "Low": 2}
+    confirmed = sorted(confirmed, key=lambda it: _priority_rank.get(it.get("priority", "Medium"), 1))
+
     print(f"  Identified {len(confirmed)} issue(s) for human review.")
     if questions:
         print(f"  {len(questions)} clarifying question(s) will be asked before Section 3 HITL.")
@@ -572,26 +582,30 @@ def node_identified_issues_hitl(state: PipelineState) -> PipelineState:
         memory.append(f"User confirmed during issues review: {hitl_note}")
     structured_updates = {}
     if hitl_note:
-        nl_geom = parse_nl_cross_section_geometry(hitl_note)
-        if nl_geom and nl_geom.get("elements"):
-            lane_count = nl_geom.get("lane_count") or sum(
-                1 for e in nl_geom.get("elements", [])
-                if "travel lane" in e.get("label", "").lower()
+        # GEOMETRY-LOCK FIX (this session): cross_section is frozen at Stage 3
+        # (cross_section_hitl). A geometry-flavored phrase surfacing during
+        # ISSUE review (this function) is at most evidence that an issue's
+        # TEXT mischaracterized already-confirmed geometry (e.g. an issue
+        # calling a bike lane "shared" when the locked cross-section already
+        # has it as a dedicated 5' lane) — it is not a mandate to re-open and
+        # rewrite cross_section state. dual_hitl.py's nl_identified_issues_hitl
+        # already treats geometry language as "logged for awareness only, not
+        # applied to cross-section state" (see looks_like_geometry_correction
+        # usage there); this function previously contradicted that by writing
+        # structured_updates["cross_section"] via TWO separate paths — the
+        # nl_geom branch AND the _parse_nl_corrections/_propagate_structured_
+        # hitl_corrections branch below it. Both silently mutated confirmed
+        # post-lock geometry from an issue-review note. Removed. Actual
+        # geometry corrections must go through the cross_section_hitl gate
+        # (Stage 3), not this path.
+        from dual_hitl_issues import looks_like_geometry_correction
+        if looks_like_geometry_correction(hitl_note):
+            print(
+                "  [IssuesHITL] Geometry/cross-section language detected during "
+                "issue review — logged for awareness only, not applied to "
+                "cross-section state. Corridor geometry corrections must go "
+                "through the cross-section HITL gate (Stage 3)."
             )
-            structured_updates["cross_section"] = {
-                **(state.get("cross_section") or {}),
-                **nl_geom,
-                "source": "issues_hitl_nl_geometry",
-            }
-            if lane_count:
-                structured_updates["hitl_corrected_lane_count"] = int(lane_count)
-            print("  [IssuesHITL] Structured cross-section updated from geometry note.")
-        else:
-            parsed = _parse_nl_corrections(hitl_note)
-            if parsed:
-                structured_updates = _propagate_structured_hitl_corrections(state, parsed)
-                if structured_updates:
-                    print("  [IssuesHITL] Structured geometry state updated from correction note.")
     from dual_hitl_issues import reconcile_interventions_after_issues_review, postprocess_identified_issues
     interventions = state.get("interventions") or []
     

@@ -2,7 +2,6 @@ import copy
 import re
 from typing import Any, Dict, List, Optional
 
-from .specialist import run_specialists_parallel
 
 # Generic vocabulary for elements/interventions whose purpose is to separate
 # opposing directions of travel — physically incompatible with a confirmed
@@ -261,13 +260,14 @@ def _strip_oneway_incompatible_elements(interventions: list, oneway: bool) -> tu
                 return True, "right_travel_lane on one-way road (phantom opposing lane)"
             return False, ""
 
-        # FLAG (compatibility gap): this only reads iv["cross_section_changes"].
-        # Any cached/older intervention that still carries the legacy
-        # before_after_widths / quantitative_specs.before_after_widths keys
-        # (e.g. mid-migration outputs) will pass through this filter
-        # untouched — median/phantom-lane/counter-flow elements in the old
-        # numeric shape won't be stripped. Confirm whether legacy-shaped
-        # interventions can still reach this function before relying on it.
+        # RESOLVED (2026-07-10): confirmed live gap, not a legacy/cached-state
+        # hypothetical. dual_agents/gemini_loop.py's Stage 8 Gemini-concept
+        # interventions populate before_after_widths (list of
+        # {"label","proposed_m"} dicts) and never set cross_section_changes,
+        # so they reached this filter unstripped on one-way corridors.
+        # dual_personas/normalization.py separately produces a canonical
+        # before_after_widths as a dict keyed by label — both shapes are
+        # handled below with the same _should_strip_label rules.
         changes = iv.get("cross_section_changes")
         if isinstance(changes, list):
             kept = []
@@ -282,74 +282,39 @@ def _strip_oneway_incompatible_elements(interventions: list, oneway: bool) -> tu
                         continue
                 kept.append(el)
             iv["cross_section_changes"] = kept
+        else:
+            baw = iv.get("before_after_widths")
+            if isinstance(baw, list):
+                kept_list = []
+                for el in baw:
+                    if isinstance(el, dict):
+                        strip, reason = _should_strip_label(el.get("label", "") or "")
+                        if strip:
+                            removed_count += 1
+                            print(f"  [OneWayFilter] ❌ Removed element "
+                                  f"'{el.get('label','?')}' from "
+                                  f"'{iv.get('title','?')}' — {reason}.")
+                            continue
+                    kept_list.append(el)
+                iv["before_after_widths"] = kept_list
+            elif isinstance(baw, dict):
+                kept_dict = {}
+                for label, val in baw.items():
+                    strip, reason = _should_strip_label(label or "")
+                    if strip:
+                        removed_count += 1
+                        print(f"  [OneWayFilter] ❌ Removed element "
+                              f"'{label}' from "
+                              f"'{iv.get('title','?')}' — {reason}.")
+                        continue
+                    kept_dict[label] = val
+                iv["before_after_widths"] = kept_dict
 
         filtered.append(iv)
 
     if removed_count > 0:
         print(f"  [OneWayFilter] Removed {removed_count} incompatible element(s).")
     return filtered, removed_count
-
-
-# FLAG (dead code candidate): nothing in this file calls _sum_proposed_widths
-# anymore now that _strip_oneway_incompatible_elements no longer accumulates
-# meters. Left in place rather than deleted, per scoping discipline — need:
-#   grep -rn "_sum_proposed_widths(" --include="*.py" .
-# to confirm no external caller before removing it.
-def _sum_proposed_widths(iv: dict) -> float:
-    total = 0.0
-    flat = iv.get("before_after_widths") or iv.get("cross_section") or []
-    if isinstance(flat, list):
-        for el in flat:
-            if isinstance(el, dict):
-                total += float(el.get("proposed_m") or el.get("width_m") or 0)
-    qs_baw = (iv.get("quantitative_specs") or {}).get("before_after_widths")
-    if isinstance(qs_baw, dict):
-        for widths in qs_baw.values():
-            if isinstance(widths, dict):
-                total += float(widths.get("proposed_m") or 0)
-    return total
-
-
-def _revalidate_specialists_for_alternative(
-    built: dict,
-    prior_specialist_outputs: list,
-    vision_desc: str,
-    typology: str,
-    query: str,
-    clarification_answers: dict = None,
-    lat: float = None,
-    lon: float = None,
-    osm_context: str = "",
-    correction_memory: list = None,
-) -> list:
-    affected_ids = [
-        so.get("agent_id") for so in prior_specialist_outputs
-        if so.get("relevance") in ("primary", "secondary") and so.get("agent_id")
-    ]
-    if not affected_ids:
-        return prior_specialist_outputs
-
-    new_ivs = built.get("interventions") or []
-    refreshed = run_specialists_parallel(
-        affected_ids,
-        new_ivs,
-        vision_desc,
-        typology,
-        query,
-        clarification_answers=clarification_answers,
-        round_num=0,
-        lat=lat,
-        lon=lon,
-        osm_context=osm_context,
-        correction_memory=correction_memory,
-    )
-    refreshed_by_id = {so.get("agent_id"): so for so in refreshed}
-
-    updated = []
-    for so in prior_specialist_outputs:
-        aid = so.get("agent_id")
-        updated.append(refreshed_by_id.get(aid, so))
-    return updated
 
 
 def _clamp_normalize_and_check_feasibility(

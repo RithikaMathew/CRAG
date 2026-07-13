@@ -227,6 +227,7 @@ even if it doesn't fit neatly into a section above.
 #                            lane-count / median inference wherever they conflict.
 # ──────────────────────────────────────────────────────────────────────────────
 SAMPLE_VISION = """\
+
 ======================================================================
   VISION REVIEW — CONFIRM BEFORE PIPELINE CONTINUES
 ======================================================================
@@ -235,22 +236,23 @@ SAMPLE_VISION = """\
 PART 1: HOLISTIC OBSERVATION
 ═══════════════════════════════════════════════════════════════════════════
 
-1.  **Safety concerns**:
-    *   **Vehicle-pedestrian conflict**: The street exhibits high pedestrian activity (people visible walking on sidewalks in both views) within a commercial district. The presence of continuous parallel parking on both sides of the street significantly obstructs sightlines for both drivers and pedestrians, increasing the risk of vehicle-pedestrian collisions, especially if pedestrians attempt mid-block crossings or drivers are pulling out of parking spaces. The risk of "dooring" for pedestrians walking close to parked cars is also present.
-    *   **Vehicle-cyclist conflict**: There is no visible dedicated cycling infrastructure. This forces cyclists to share the travel lanes with motor vehicles, which are effectively narrowed by the parked cars. This creates a high risk of collisions between vehicles and cyclists, including rear-end collisions, side-swipes, and "dooring" incidents.
-    *   **Lack of marked crosswalks**: no marked crosswalks visible in this mid-block view within the immediate mid-block segment in either view. This can encourage informal pedestrian crossings at unpredictable locations, increasing the risk of collisions with moving vehicles.
-    *   **Road surface degradation**: Visible cracks and minor patching on the asphalt surface (in both views) could pose a minor hazard for cyclists and motorcyclists, potentially affecting stability.
+1.  **Safety concerns:**
+    *   **Vulnerable Road User Exposure:** The presence of a "SCHOOL" sign (south-facing view) indicates a high likelihood of child pedestrian activity, yet dedicated, protected infrastructure for pedestrians and cyclists appears limited.
+    *   **Pedestrian Crossing:** While crosswalks are marked and an "ALL WAY" stop sign is present at the intersection (north-facing view), the absence of clearly visible curb ramps and tactile warning surfaces at the immediate corners (south-facing view, north-facing view) creates a significant barrier and potential hazard for users with mobility or visual impairments.
+    *   **Cycling Safety:** Cyclists are directed to share the rightmost travel lane (south-facing view, bicycle symbol), exposing them to direct conflicts with motor vehicle traffic, especially turning vehicles and "dooring" risks from parked cars.
+    *   **Vehicle Speed:** The wide lanes and relatively straight geometry of West St (visible in all views) may encourage higher operating speeds, which increases the severity of potential crashes, particularly in a residential and school zone context.
+    *   **Fixed Object Hazards:** Numerous utility poles are located within the sidewalk clear zone (visible on both sides in both street-level views), posing an obstruction and fixed object hazard for pedestrians.
+    *   **Driveway Conflicts:** Frequent driveways cutting across sidewalks (visible on both sides in both street-level views) create numerous potential conflict points between vehicles entering/exiting properties and pedestrians.
 
-2.  **Vulnerable road user exposure**:
-    *   **Pedestrians**: Are highly exposed to vehicle traffic due to obstructed sightlines from parked cars and the absence of marked crossing points. While sidewalks appear continuous and clear, the interface with the street presents significant risks.
-    *   **Cyclists**: Are highly exposed as they must operate in mixed traffic with motor vehicles, without any dedicated space. The presence of parked cars further exacerbates this by narrowing effective lane widths and introducing the risk of dooring.
-    *   **People with disabilities**: While continuous sidewalks are present, the lack of visible curb ramps or detectable warning surfaces at potential crossing points (even mid-block, if informal crossings occur) could create significant barriers for individuals using wheelchairs or other mobility aids, potentially forcing them into the roadway to navigate elevation changes.
+2.  **Vulnerable road user exposure:**
+    *   **Pedestrians:** Pedestrians have sidewalks, but their continuity is interrupted by driveways, and their clear path is obstructed by utility poles. The lack of visible curb ramps and tactile warning surfaces at the intersection corners creates significant accessibility challenges. The "SCHOOL" sign highlights the presence of children, who are particularly vulnerable.
+    *   **Cyclists:** Cyclists are integrated into the general traffic flow in the rightmost lane, indicated by a bicycle symbol (south-facing view). This exposes them to direct interaction with motor vehicles, increasing their risk of collisions, especially at the intersection and due to parked cars. There is no dedicated, physically separated cycling infrastructure.
+    *   **People with disabilities:** The apparent [no curb ramps visible in the provided imagery] and tactile warning surfaces at the intersection corners (south-facing view, north-facing view) creates a significant barrier for individuals using wheelchairs or with visual impairments, potentially forcing them into the street to navigate the intersection.
 
-3.  **Operating context**:
-    *   **Road geometry**: The road, "Pecan St," is a straight, two-lane, two-way street. The presence of parallel parking on both sides effectively narrows the travel lanes.
-    *   **Traffic environment**: The visible commercial land use (shops, restaurants) suggests a vibrant urban environment with high pedestrian volumes, frequent vehicle stopping and parking, and potentially delivery vehicle activity. This context implies a need for lower operating speeds and careful interaction between modes.
-    *   **Land use**: The street is lined with commercial and retail establishments, indicating a destination area that attracts both vehicular and pedestrian traffic.
-    *   **Likely safety issues**: The combination of high pedestrian activity, parallel parking, and shared lanes for cyclists points to a high potential for vehicle-pedestrian and vehicle-cyclist conflicts. The urban commercial setting also suggests potential for congestion and driver distraction.
+3.  **Operating context:**
+    *   **Road Geometry:** West St is a [VISION STATED four LANES — OVERRIDDEN BY OSM: 2 lanes] arterial ([VISION STATED two LANES — OVERRIDDEN BY OSM: 2 lanes] in each direction) with a double yellow center line, running through a residential area. It has a relatively straight alignment with a slight grade change and curve in the distance.
+    *   **Traffic Environment:** The intersection is controlled by an "ALL WAY" stop (north-facing view). Parked cars line both sides of the street, reducing effective lane width and creating potential sightline obstructions. The presence of a "SCHOOL" sign (south-facing view) indicates a sensitive environment with increased pedestrian activity.
+    *   **Land Use:** The immediate area is predominantly residential, characterized by single-family homes directly fronting the street. This suggests a need for a design that prioritizes safety for residents, pedestrians, and cyclists, rather than solely optimizing for vehicle throughput.
 
 ═══════════════════════════════════════════════════════════════════════════
 PART 2: STRUCTURED AUDIT
@@ -259,104 +261,123 @@ PART 2: STRUCTURED AUDIT
 ─────────────────────────────────────────────────────────────────────────
 ENVIRONMENT
 ─────────────────────────────────────────────────────────────────────────
--   **What type of location is this?**: Mid-block segment of an urban street with commercial frontage.
--   **Any visible street names, signs, or geographic identifiers?**: "Pecan St" is painted on the road surface in both views. The Google Street View overlay indicates "Austin, Texas."
--   **Land uses directly visible?**: Predominantly commercial and retail establishments (e.g., "Touché," "Pizzeria Slice," "Margarita's," "Jou Jou") on both sides of the street.
--   **Number of lanes and their function**: One through lane visible in each direction, for a total of two travel lanes. Parallel parking is present on both sides of the street.
--   **Road geometry and how it affects sight distance**: The road segment is straight. Parallel parked cars on both sides significantly obstruct sight distance for drivers exiting parking spots, for pedestrians attempting to cross, and for drivers looking for cross-street traffic (though no intersection is visible in the immediate foreground).
--   **Time of day and lighting conditions**: Clear, sunny conditions, indicating daytime. Natural lighting is adequate.
--   **Any visible grade changes or road level differentials?**: The road appears relatively flat with no significant grade changes visible in either direction.
--   **Any physical, painted, or graded separation between opposing travel directions**: A solid double yellow line is visible in the center of the roadway in both views, separating opposing travel directions. No physical or graded median is visible.
+-   **Type of location:** This is an intersection of a [VISION STATED four LANES — OVERRIDDEN BY OSM: 2 lanes] arterial road (West St) with a local cross street, situated within a residential neighborhood.
+-   **Any visible street names, signs, or geographic identifiers?** "West St" is painted on the pavement (south-facing view, aerial view). A Google Street View label indicates "4101 West St, Oakland, California" (south-facing view). An "ALL WAY" stop sign is visible at the northeast corner (north-facing view). A "SCHOOL" sign is visible on the west side of West St (south-facing view).
+-   **Land uses directly visible?** Predominantly residential, with single-family homes directly fronting the street on both sides.
+-   **Number of lanes and their function:** West St has four through lanes (two in each direction). The rightmost lane in the southbound direction (south-facing view) also functions as a shared lane for cyclists, indicated by a bicycle symbol. The leftmost lane in the northbound direction (north-facing view) has a left-turn arrow marking. The cross street appears to have [VISION STATED one LANES — OVERRIDDEN BY OSM: 2 lanes] in each direction.
+-   **Road geometry and how it affects sight distance:** West St is a relatively straight segment with a slight curve and grade change (uphill looking north, downhill looking south). The intersection is a standard four-way configuration. Sight distance along West St appears generally adequate, though parked cars near the intersection (e.g., silver sedan in north-facing view, right side) could slightly obstruct sightlines for drivers on the cross street or pedestrians.
+-   **Time of day and lighting conditions:** The north-facing view appears to be under cloudy conditions, possibly mid-day. The south-facing view shows bright sun with some clouds, suggesting mid-morning or afternoon. The aerial view shows strong shadows, consistent with mid-day.
+-   **Any visible grade changes or road level differentials?** Yes, a visible grade change is present, with the road appearing to ascend towards the north and descend towards the south.
+-   **Any physical, painted, or graded separation between opposing travel directions?** A double yellow line separates opposing travel directions. No physical median or graded separation is visible.
 
 ─────────────────────────────────────────────────────────────────────────
 PAVEMENT CONDITION & MARKINGS
 ─────────────────────────────────────────────────────────────────────────
--   **Road surface condition**: The asphalt road surface shows signs of degradation, including numerous cracks and some patching, particularly visible in the foreground of both views. No major potholes are immediately apparent.
--   **Lane markings, center lines, edge lines**: A solid double yellow center line is present and appears mostly intact, separating the two directions of travel. No distinct edge lines are visible, as the travel lanes transition directly into parallel parking areas.
--   **Crosswalk or stop bar markings**: no marked crosswalks visible in this mid-block view or stop bars are visible within the immediate segment shown in either view.
--   **Any drainage features or evidence of water management?**: No specific drainage features like grates or inlets are clearly visible in the immediate foreground, though standard curb and gutter systems are likely present along the sidewalks.
+-   **Road surface condition:** The road surface generally appears to be in fair to good condition, with some minor cracking and patching visible in various areas (e.g., north-facing view, center lanes).
+-   **Lane markings, center lines, edge lines:** Double yellow center lines are present and mostly clear, though some fading is visible (aerial view). White dashed lane lines are present and visible. No distinct edge lines are visible separating the travel lane from the parking area.
+-   **Crosswalk markings:** Ladder-style crosswalk markings are present at the intersection (south-facing view, aerial view) and appear to be in fair condition, though some fading is visible.
+-   **Stop bar markings:** A stop bar is visible for the cross street approaching West St (aerial view, south-facing view). A "STOP" pavement marking is also visible in the northbound lanes of West St (north-facing view). Both appear to be in fair condition.
+-   **Any drainage features or evidence of water management?** Curbs are present along the roadway. No specific drainage grates or inlets are clearly visible in the immediate foreground of the street-level views.
 
 ─────────────────────────────────────────────────────────────────────────
 PEDESTRIAN & ACCESSIBILITY
 ─────────────────────────────────────────────────────────────────────────
--   **Curb ramps or tactile warning surfaces**: [no curb ramps visible in the provided imagery] or tactile warning surfaces are visible at the immediate foreground or mid-block locations in either view.
--   **Pedestrian path**: Continuous concrete sidewalks are visible on both sides of the street in both views. They appear to be of adequate width for pedestrian movement and are generally clear of major obstructions, though lampposts, trash cans, and street furniture are present (e.g., lamppost and trash can on the left foreground of the west-facing view).
--   **Any informal desire paths? What do they reveal about user behavior?**: No informal desire paths are visible in the road surface or adjacent landscaping.
--   **Specific ADA/PROWAG gaps observable?**: [no curb ramps visible in the provided imagery] or detectable warning surfaces are visible at the near-side curb in the foreground of both views, or along the length of the visible sidewalks where a crossing might occur. This suggests a potential gap in accessibility that may not meet ADA/PROWAG requirements for individuals using wheelchairs, strollers, or other mobility aids, potentially forcing them into the roadway to navigate changes in elevation.
+-   **Curb ramps:** Curb ramps with detectable warning surfaces are not clearly visible at any of the four corners of the immediate intersection shown in the foreground of the street-level views (south-facing view, north-facing view). Curbs are present at these locations.
+-   **Tactile warning surfaces:** Tactile warning surfaces are not visible at any of the four corners of the immediate intersection (south-facing view, north-facing view).
+-   **Pedestrian path:** Sidewalks are present on both sides of West St and appear to be continuous along the visible segments.
+    -   **Surface:** The sidewalks are concrete and appear generally in fair condition, though some sections show cracking or unevenness (e.g., north-facing view, left sidewalk).
+    -   **Width:** The sidewalks appear to be of standard width, but some sections may be constrained by utility poles or landscaping.
+    -   **Continuity:** The sidewalks appear continuous but are frequently interrupted by driveways (e.g., north-facing view, left side).
+    -   **Obstructions:** Utility poles are present within the sidewalk clear space in several locations (e.g., north-facing view, right side; south-facing view, left side). A parked vehicle is partially on the sidewalk/shoulder (gold sedan in north-facing view, left side).
+-   **Any informal desire paths?** No clear informal desire paths are visible in these views.
+-   **Specific ADA/PROWAG gaps observable?** The absence of clearly visible curb ramps and tactile warning surfaces at all four corners of the immediate intersection (south-facing view, north-facing view) suggests a potential accessibility gap for users with mobility impairments or visual impairments.
 
 ─────────────────────────────────────────────────────────────────────────
 CYCLING INFRASTRUCTURE
 ─────────────────────────────────────────────────────────────────────────
--   **Any dedicated cycling facility visible?**: No dedicated cycling facilities (e.g., bike lanes, cycle tracks) are visible in either view.
--   **If absent: where would a cyclist be forced to travel?**: Cyclists would be forced to share the general purpose travel lanes with motor vehicles.
--   **What specific conflicts or risks does a cyclist face here?**: Cyclists sharing lanes with motor vehicles are at risk of rear-end or side-swipe collisions, especially given the relatively narrow effective travel lanes due to parked cars. Cyclists traveling alongside parked cars are also at high risk of being struck by suddenly opened vehicle doors ("dooring" risk).
+-   **Any dedicated cycling facility visible?** No physically separated or buffered bike lanes are visible. A bicycle symbol is painted in the rightmost southbound lane (south-facing view), indicating a shared lane or a conventional bike lane without physical separation.
+-   **If absent: where would a cyclist be forced to travel?** Cyclists would be forced to travel in the general purpose travel lanes, specifically the rightmost lane in each direction, sharing space with motor vehicles.
+-   **What specific conflicts or risks does a cyclist face here?** Cyclists sharing the rightmost lane are exposed to conflicts with turning vehicles (especially right turns at the intersection), merging traffic, and through traffic. Parked cars (visible on both sides in all views) create a risk of "dooring" and may force cyclists to swerve into the main travel lane. The lack of physical separation increases the risk of side-swipe collisions with motor vehicles.
 
 ─────────────────────────────────────────────────────────────────────────
 VEHICLE OPERATIONS & CONFLICTS
 ─────────────────────────────────────────────────────────────────────────
--   **Every visible vehicle: type, position, direction of travel**:
-    *   **[West-facing view]**: A black sedan is parked on the left side, facing west. A silver sedan is parked on the left side, facing west. A red SUV is parked on the right side, facing west. A white sedan is partially visible, parked on the far left, facing west. Several other parked cars are visible further down the street on both sides.
-    *   **[East-facing view]**: A white sedan is parked on the left side, facing east. A grey sedan is parked on the right side, facing east. A white SUV is traveling in the eastbound lane, mid-block. Several other parked cars are visible further down the street on both sides.
--   **Lane widths and space allocation**: The road space is allocated to two travel lanes (one in each direction) and parallel parking on both sides. The travel lanes appear relatively narrow due to the presence of parked cars, which effectively reduces the available width for moving vehicles. Pedestrians have dedicated sidewalks.
--   **Operating speed**:
-    *   **INFERRED**: Based on the urban commercial land use, the presence of parallel parking, high pedestrian activity, and relatively narrow effective travel lanes, the road geometry may encourage operating speeds around 20-25 mph. No posted speed limit signs are visible.
--   **Vehicle-pedestrian or vehicle-cyclist conflict points**:
-    *   **Mid-block crossings**: The no marked crosswalks visible in this mid-block view within the visible segment encourages pedestrians to cross mid-block, creating conflict points with moving vehicles at any point along the segment.
-    *   **Parking interactions**: Drivers pulling out of or into parallel parking spots may conflict with pedestrians on the sidewalk or cyclists in the travel lane. Pedestrians are at risk of "dooring" from parked vehicles.
-    *   **Shared lanes**: Cyclists sharing the travel lanes are in direct conflict with motor vehicles throughout the segment.
--   **Sight distance**: Sight distance for drivers and pedestrians is significantly obstructed by the continuous line of parallel parked cars on both sides of the street, particularly for pedestrians attempting to cross and for drivers pulling out of parking spaces.
+-   **Every visible vehicle: type, position, direction of travel:**
+    *   North-facing view: Gold sedan parked on the west side, partially on the sidewalk/shoulder, facing north. Silver sedan parked on the east side, facing north. Dark sedan in the distance in the northbound lanes. Dark SUV in the distance in the southbound lanes.
+    *   South-facing view: Two silver sedans parked on the west side, facing south. Two white sedans in the southbound lanes, one stopped at the crosswalk, one behind it. Dark sedan in the northbound lanes. Several other vehicles in the distance.
+    *   Aerial view: Confirms numerous parked cars along both sides of West St and vehicles in the travel lanes.
+-   **Lane widths and space allocation:** West St has two relatively wide lanes in each direction. The space allocation appears heavily weighted towards motor vehicle travel, with minimal dedicated space for cycling (shared lane) and standard sidewalks for pedestrians.
+-   **Operating speed:**
+    *   **INFERRED:** The wide lanes, relatively straight geometry, and lack of physical traffic calming measures may encourage operating speeds around 30-35 mph, despite the residential context and the "ALL WAY" stop at the intersection.
+    *   **CONFIRMED:** An "ALL WAY" stop sign is visible at the northeast corner (north-facing view). No posted speed limit sign is visible.
+-   **Vehicle-pedestrian or vehicle-cyclist conflict points: where exactly?**
+    *   **Intersection:** Turning vehicles (especially right turns) could conflict with pedestrians in the crosswalks and cyclists in the rightmost lane.
+    *   **Driveways:** Frequent driveways along both sides of West St create conflict points where vehicles entering or exiting properties may not see pedestrians on the sidewalk.
+    *   **Parked cars:** Vehicles pulling out from parking spaces or opening doors create hazards for cyclists and pedestrians.
+    *   **Shared lane:** Cyclists in the shared rightmost lane are in direct conflict with motor vehicle traffic.
+-   **Sight distance: adequate or obstructed?** Generally adequate along West St. However, parked cars near the intersection (e.g., silver sedan in north-facing view, right side) could slightly obstruct sightlines for drivers on the cross street or pedestrians attempting to cross.
 
 ─────────────────────────────────────────────────────────────────────────
 SAFETY DEFICIENCIES
 ─────────────────────────────────────────────────────────────────────────
-1.  **(a) What is missing or wrong**: No dedicated cycling infrastructure is visible.
-    **(b) Exact location**: Throughout the entire visible road segment in both views.
-    **(c) Specific crash or injury risk**: Forces cyclists to share travel lanes with motor vehicles, increasing the risk of vehicle-cyclist collisions (rear-end, side-swipe) and "dooring" incidents from parked cars.
+-   (a) **Lack of clearly visible curb ramps and tactile warning surfaces** at the immediate corners of the intersection.
+    (b) At all four corners of the intersection visible in the foreground of the south-facing and north-facing views (e.g., southwest corner in south-facing view, southeast corner in south-facing view, northwest corner in north-facing view, northeast corner in north-facing view).
+    (c) This creates a barrier for pedestrians with mobility impairments (e.g., wheelchair users) and visual impairments, potentially forcing them into the roadway or making crossing difficult and unsafe. This condition may not meet ADA/PROWAG requirements.
 
-2.  **(a) What is missing or wrong**: no marked crosswalks visible in this mid-block view.
-    **(b) Exact location**: no marked crosswalks visible in this mid-block view within the immediate mid-block segment in either view.
-    **(c) Specific crash or injury risk**: Encourages informal mid-block pedestrian crossings, increasing the risk of vehicle-pedestrian collisions due to unexpected pedestrian presence in the roadway and reduced driver awareness.
+-   (a) **Shared lane for cyclists without physical separation.**
+    (b) Visible in the rightmost southbound lane of West St, indicated by a bicycle symbol (south-facing view).
+    (c) This exposes cyclists to direct conflicts with motor vehicle traffic, increasing the risk of side-swipe collisions, rear-end collisions, and conflicts with turning vehicles, especially at the intersection.
 
-3.  **(a) What is missing or wrong**: Obstructed sightlines due to parallel parked cars.
-    **(b) Exact location**: Along both sides of the street, where cars are parked, in both views.
-    **(c) Specific crash or injury risk**: Reduces visibility for drivers (especially those pulling out of parking or looking for pedestrians) and pedestrians (when stepping into the street from between cars), increasing the risk of vehicle-pedestrian and vehicle-vehicle collisions.
+-   (a) **Utility poles located within the pedestrian clear zone on sidewalks.**
+    (b) Several utility poles are visible on both the east and west sidewalks of West St (e.g., north-facing view, right side sidewalk; south-facing view, left side sidewalk).
+    (c) These poles act as fixed object hazards and can obstruct the continuous clear path of travel for pedestrians, particularly those using wheelchairs or with visual impairments, potentially forcing them closer to the roadway or into other obstructions.
 
-4.  **(a) What is missing or wrong**: Road surface degradation (cracks).
-    **(b) Exact location**: Visible throughout the asphalt road surface in the foreground and midground of both views.
-    **(c) Specific crash or injury risk**: While not severe, cracks can pose a minor hazard for cyclists and motorcyclists (potential for loss of control) and contribute to vehicle wear and tear.
+-   (a) **Vehicle parked partially on the sidewalk/shoulder.**
+    (b) Gold sedan parked on the west side of West St (north-facing view, foreground left).
+    (c) This obstructs the pedestrian path, forcing pedestrians to walk around the vehicle, potentially into the street, and can damage sidewalk infrastructure.
 
-5.  **(a) What is missing or wrong**: [no curb ramps visible in the provided imagery] or detectable warning surfaces are visible at potential crossing points.
-    **(b) Exact location**: At the near-side curb in the foreground of both views, and along the length of the visible sidewalks where a crossing might occur.
-    **(c) Specific crash or injury risk**: Creates barriers for individuals using wheelchairs, strollers, or other mobility aids, potentially forcing them into the roadway to navigate changes in elevation, increasing their exposure to traffic. This suggests a potential gap in accessibility that may not meet ADA/PROWAG requirements.
+-   (a) **Frequent driveways cutting across sidewalks.**
+    (b) Visible along both sides of West St (e.g., north-facing view, left side; south-facing view, left side).
+    (c) Each driveway creates a potential conflict point where vehicles entering or exiting properties may not see pedestrians on the sidewalk, increasing the risk of vehicle-pedestrian collisions.
+
+-   (a) **Potential for high operating speeds due to wide lanes and straight geometry in a residential/school zone.**
+    (b) Visible along the entire segment of West St in all views.
+    (c) Higher speeds increase the severity of crashes, particularly for vulnerable road users like pedestrians and cyclists, and can make crossing the street more challenging. While an "ALL WAY" stop is present at the intersection, speeds mid-block could still be high.
+
+-   (a) **Parked cars near the intersection potentially obstructing sightlines.**
+    (b) Silver sedan parked on the east side of West St, near the intersection (north-facing view, foreground right). Other parked cars are visible further down.
+    (c) Obstructed sightlines can reduce visibility for drivers on the cross street attempting to turn onto West St, or for pedestrians attempting to cross, increasing the risk of collisions.
 
 [CROSS-SECTION EXTRACTION — AUTHORITATIVE FOR LANE GEOMETRY & MEDIAN]
 Read from a cross-section diagram. This OVERRIDES any street-view inference about lane count, lane widths, and median presence.
 
-Here's the extraction from the road cross-section diagram:
+Here is the extraction from the ROAD CROSS-SECTION DIAGRAM:
 
-*   **Total right-of-way width:** 80' (11' + 8' + 10.5' + 10.5' + 10.5' + 10.5' + 8' + 11')
-
+*   **Total right-of-way width:** not labeled (Curb to Curb Width 58')
 *   **Elements across the section (left-to-right):**
-    *   Sidewalk/Buffer: 11'
-    *   Parking lane: 8'
-    *   Travel lane: 10.5'
-    *   Travel lane: 10.5'
-    *   Travel lane: 10.5'
-    *   Travel lane: 10.5'
-    *   Parking lane: 8'
-    *   Sidewalk/Buffer: 11'
-
-*   **Number of through travel lanes per direction:** 4 (all lanes are shown with arrows pointing in the same direction)
-
-*   **Median / central separator:** Not present.
-
+    *   Sidewalk: not labeled
+    *   Parking: 8'
+    *   Bike Lane: 5'
+    *   Travel Lane: 11'
+    *   Center Turn Lane: 10'
+    *   Travel Lane: 11'
+    *   Bike Lane: 5'
+    *   Parking: 8'
+    *   Sidewalk: not labeled
+*   **Number of through travel lanes per direction:** 1
+*   **Median / central separator:**
+    *   Present: Yes (as a Center Turn Lane)
+    *   Width: 10'
+    *   Type: Painted (functional lane)
 *   **Sidewalk, buffer, and cycling facility widths on each side:**
     *   **Left side:**
-        *   Sidewalk/Buffer: 11'
-        *   Cycling facility: not labeled
+        *   Sidewalk: not labeled
+        *   Buffer: not labeled
+        *   Cycling facility: Bike Lane 5'
     *   **Right side:**
-        *   Sidewalk/Buffer: 11'
-        *   Cycling facility: not labeled
+        *   Sidewalk: not labeled
+        *   Buffer: not labeled
+        *   Cycling facility: Bike Lane 5'
 """
 
 

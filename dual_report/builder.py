@@ -5,6 +5,7 @@ import re
 import traceback
 
 from dual_persona_eval import format_architect_obs_as_text
+from dual_persona_eval.evaluator import _FAILURE_MARKERS
 from persona_relevance import is_persona_relevant
 
 from .helpers import _scrub_vision_md, _sanitize_for_pdf, strip_hitl_correction_leaks, clean_persona_field
@@ -12,7 +13,6 @@ from .citations import (
     extract_citations,
     _best_citation_for_intervention,
     _build_interventions_detail_section,
-    _build_post_persona_section,
     build_citation_evidence_by_intervention,
 )
 from .schematic import (
@@ -30,7 +30,7 @@ def synthesize_report(query, interventions, persona_scores, context_chunks,
                        architect_consensus, vision_desc="", image_path=None,
                        persona_evaluations=None, vision_error="", osm_context="",
                        design_alternatives=None, recommended_alternative_index=0,
-                       specialist_outputs=None, cross_section=None,
+                       cross_section=None,
                        design_space=None):
     _confirmed_row_ft = (cross_section or {}).get("confirmed_row_ft")
     # Scrub LaTeX/Final-Answer artifacts and HITL correction leaks from vision_desc
@@ -87,7 +87,9 @@ def synthesize_report(query, interventions, persona_scores, context_chunks,
         except (TypeError, ValueError):
             return 0
 
-    ideation = [iv for iv in interventions if not iv.get("persona_driven")]
+    # "persona_driven" filter removed (this session) — confirmed dead repo-wide,
+    # nothing sets this key; the filter was a permanent no-op.
+    ideation = list(interventions)
     ideation.sort(key=lambda iv: (_track_rank.get((iv.get("track") or "").lower(), 3), _as_int_id(iv.get("id", 0))))
     ranked = [{
         "intervention": iv,
@@ -431,17 +433,6 @@ def synthesize_report(query, interventions, persona_scores, context_chunks,
         alternatives_md += format_alternatives_markdown(
             design_alternatives, recommended_alternative_index or 0,
         )
-        na_agents = [
-            so.get("agent_id", "?")
-            for so in (specialist_outputs or [])
-            if so.get("relevance") == "not_applicable"
-        ]
-        if na_agents:
-            alternatives_md += (
-                "\n\n_Footnote: not applicable for this corridor — "
-                + ", ".join(na_agents) + " (excluded from score tables)._"
-            )
-
         if _is_oneway:
             _flagged_alts = []
             for _i, _alt in enumerate(design_alternatives):
@@ -481,7 +472,6 @@ def synthesize_report(query, interventions, persona_scores, context_chunks,
         f"---\n\n"
     )
 
-    clean_arch_obs = _sanitize_for_pdf(format_architect_obs_as_text(architect_observations).strip() or "_(none generated)_")
     clean_arch_consensus = _sanitize_for_pdf(architect_consensus.strip() or "_(none generated)_")
 
     clean_arch_consensus = re.sub(
@@ -514,8 +504,6 @@ def synthesize_report(query, interventions, persona_scores, context_chunks,
             print("  [ReportScrub] Stripped legacy/unexpected section from LLM body.")
     body = re.sub(r"\n{3,}", "\n\n", body).strip()
 
-    post_persona_md = _build_post_persona_section(interventions)
-
     equity_md, body = _extract_equity_block(body)
     missing_md, body = _extract_whats_missing_block(body)
 
@@ -528,8 +516,7 @@ def synthesize_report(query, interventions, persona_scores, context_chunks,
         )
 
     section5_md = _build_section5_md(
-        clean_arch_consensus, equity_md, post_persona_md,
-        interventions=interventions,
+        clean_arch_consensus, equity_md,
         ranked=ranked,
         confirmed_row_ft=_confirmed_row_ft,
         cross_section=cross_section,
@@ -545,21 +532,18 @@ def synthesize_report(query, interventions, persona_scores, context_chunks,
 
     appendix = (
         f"\n\n---\n\n"
-        f"## Appendix B — Multi-Stakeholder Evaluation Summary\n\n"
+        f"## Appendix A — Multi-Stakeholder Evaluation Summary\n\n"
         f"{persona_matrix_md}\n\n"
         f"**Key:** One row per persona. Personas give qualitative current-vs-proposed feedback "
         f"(safety, comfort, willingness) — there are no numeric scores.\n\n"
         f"---\n\n"
-        f"## Appendix C — Road Architect's Initial Observations\n\n"
-        f"{clean_arch_obs}\n\n"
-        f"---\n\n"
-        f"## Appendix D — Individual Persona Voices & Detailed Rationales\n\n"
+        f"## Appendix B — Individual Persona Voices & Detailed Rationales\n\n"
         f"{persona_md}\n\n"
         f"---\n\n"
-        f"## Appendix E — Citation Evidence by Intervention\n\n"
+        f"## Appendix C — Citation Evidence by Intervention\n\n"
         f"{cite_md}\n\n"
         f"---\n\n"
-        f"## Appendix F — Generation Metadata (Technical)\n\n"
+        f"## Appendix D — Generation Metadata (Technical)\n\n"
         f"**Analysis mode:** Three-track (Innovative / Transitional / Conventional)\n"
         f"**Query (system):** {query or '(empty)'}\n"
         f"**Generated:** {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S UTC')}\n"
@@ -582,22 +566,17 @@ def _build_full_md(query, report_text, ranked, vision_desc, image_path,
                    architect_consensus, context_chunks,
                    design_alternatives=None, recommended_alternative_index=0,
                    osm_context="", hitl_cross_section=None,
-                   specialist_outputs=None, architect_initial_recommendation="",
                    design_space=None, persona_matrix_md="",
                    persona_evaluations_current=None, persona_evaluations_by_tier=None,
-                   recommendation_tracks_md=""):
+                   recommendation_tracks_md="", missing_alternatives=None):
     """Build canonical markdown — section order matches report_pdf/builder.py TOC.
 
-    NOTE: architect_initial_recommendation is still accepted as a param (for
-    backward compatibility with existing call sites that pass it) but is no
-    longer used in the body — §4 "Initial Architect Recommendation" was
-    removed per the architecture doc (node_architect no longer computes this
-    value; see persona_nodes.py / recommendation_tracks.py for the full
-    removal). persona_evaluations is ALSO still accepted/unused in the body
-    for the same reason — it was the old single-pass matrix that §5 used to
-    render; that's superseded by persona_evaluations_current (new §4) and
-    persona_evaluations_by_tier (new §6). Left in the signature rather than
-    removed since other call sites may still pass it positionally.
+    NOTE: persona_evaluations is still accepted/unused in the body — it was
+    the old single-pass matrix that §5 used to render; that's superseded by
+    persona_evaluations_current (new §4) and persona_evaluations_by_tier
+    (new §6). Left in the signature rather than removed since other call
+    sites may still pass it positionally. (architect_initial_recommendation
+    fully removed — confirmed dead on every call path.)
     """
     persona_evaluations_current = persona_evaluations_current or {}
     persona_evaluations_by_tier = persona_evaluations_by_tier or {}
@@ -675,7 +654,9 @@ def _build_full_md(query, report_text, ranked, vision_desc, image_path,
             ):
                 _val = (_peval.get(_field) or "").strip()
                 if _val:
-                    parts.append(f"- *{_heading}:* {_val}")
+                    _flagged = any(_marker in _val for _marker in _FAILURE_MARKERS)
+                    _prefix = "⚠ " if _flagged else ""
+                    parts.append(f"- *{_heading}:* {_prefix}{_val}")
             _kc = (_peval.get("key_concern") or "").strip()
             if _kc and _kc != "Not assessed.":
                 parts.append(f"- *Key concern:* {_kc}")
@@ -689,8 +670,19 @@ def _build_full_md(query, report_text, ranked, vision_desc, image_path,
     # decision — track scoring never read them, replaced with a single
     # max-5-sentence "persona_thoughts" synthesis instead). The dot grid is
     # replaced with a one-column persona_thoughts table below.
-    if design_alternatives or (design_space and design_space.get("markdown_table")):
+    if missing_alternatives:
         parts.append("## 5. Design Alternatives\n")
+        parts.append(
+            "> **Note:** one or more planned design alternatives could not be "
+            "generated this run, even after a retry. The alternatives below "
+            "are what remain.\n"
+        )
+        for _ma in missing_alternatives:
+            parts.append(f"> - {_ma.replace('MISSING_ALTERNATIVE: ', '')}")
+        parts.append("")
+    if design_alternatives or (design_space and design_space.get("markdown_table")):
+        if not missing_alternatives:
+            parts.append("## 5. Design Alternatives\n")
         if design_space and design_space.get("markdown_table"):
             parts.append(design_space["markdown_table"].strip())
             parts.append("")
@@ -789,13 +781,12 @@ def save_report(query, report_text, ranked, run_log,
                 architect_obs="", architect_consensus="",
                 context_chunks=None, osm_context="",
                 design_alternatives=None, recommended_alternative_index=0,
-                specialist_outputs=None,
-                architect_initial_recommendation="",
                 hitl_cross_section=None,
                 design_space=None,
                 recommendation_tracks=None,
                 persona_evaluations_current=None,
-                persona_evaluations_by_tier=None):
+                persona_evaluations_by_tier=None,
+                missing_alternatives=None):
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     lpath = f"{os.environ.get('CRAG_ROOT','.')}/logs/run_{ts}.json"
 
@@ -823,12 +814,11 @@ def save_report(query, report_text, ranked, run_log,
         recommended_alternative_index=recommended_alternative_index or 0,
         osm_context=osm_context,
         hitl_cross_section=hitl_cross_section,
-        specialist_outputs=specialist_outputs or [],
-        architect_initial_recommendation=architect_initial_recommendation or "",
         design_space=design_space or {},
         persona_evaluations_current=persona_evaluations_current or {},
         persona_evaluations_by_tier=persona_evaluations_by_tier or {},
         recommendation_tracks_md=_tracks_md,
+        missing_alternatives=missing_alternatives or [],
     )
     with open(rpath_md, "w") as f:
         f.write(full_md)
@@ -875,14 +865,13 @@ def save_report(query, report_text, ranked, run_log,
             )
             return m.group(1).strip() if m else ""
 
-        _appendix_b_md = _extract_appendix("B", report_text)
-        _appendix_c_md = _extract_appendix("C", report_text)
-        _appendix_d_md = _extract_appendix("D", report_text)
-        _appendix_e_md = _extract_appendix("E", report_text)
-        _appendix_f_md = _extract_appendix("F", report_text)
+        _appendix_b_md = _extract_appendix("A", report_text)
+        _appendix_d_md = _extract_appendix("B", report_text)
+        _appendix_e_md = _extract_appendix("C", report_text)
+        _appendix_f_md = _extract_appendix("D", report_text)
         _missing_appendices = [
             lbl for lbl, val in (
-                ("B", _appendix_b_md), ("C", _appendix_c_md), ("D", _appendix_d_md),
+                ("B", _appendix_b_md), ("D", _appendix_d_md),
                 ("E", _appendix_e_md), ("F", _appendix_f_md),
             ) if not val
         ]
@@ -915,14 +904,13 @@ def save_report(query, report_text, ranked, run_log,
             osm_context=osm_context,
             design_alternatives=design_alternatives or [],
             recommended_alternative_index=recommended_alternative_index or 0,
-            architect_initial_recommendation=architect_initial_recommendation or "",
             hitl_cross_section=hitl_cross_section or None,
             design_space=design_space or {},
             recommendation_tracks=recommendation_tracks,
             persona_evaluations_current=persona_evaluations_current,
             persona_evaluations_by_tier=persona_evaluations_by_tier,
+            missing_alternatives=missing_alternatives or [],
             appendix_b_md=_appendix_b_md,
-            appendix_c_md=_appendix_c_md,
             appendix_d_md=_appendix_d_md,
             appendix_e_md=_appendix_e_md,
             appendix_f_md=_appendix_f_md,

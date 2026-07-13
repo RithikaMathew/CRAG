@@ -48,16 +48,24 @@ For each gap output a JSON object with:
 - "evidence": one sentence quoting or paraphrasing the specific finding — prefer
   the issue's own body text; you may also draw on the full audit below for
   supporting detail on the SAME issue, but not to introduce a different issue.
-- "retrieval_query": concise natural-prose search string targeting the fix + the
-  relevant standard (e.g. "missing crosswalk markings MUTCD 3B.18 high-visibility
+- "retrieval_query": concise natural-prose search string describing ONLY the
+  defect/condition and the fix (e.g. "missing crosswalk markings high-visibility
   treatment"). Incorporate the road classification/direction from CORRIDOR
-  CONTEXT above where it changes which standard applies (e.g. "residential local
-  road pavement distress FDOT resurfacing guidance" vs. "urban arterial pavement
-  distress FDOT resurfacing guidance") — but only when that context is actually
-  known; never fabricate a classification/direction that wasn't given. Write as
-  plain prose — NO boolean operators (AND, OR, NOT), NO quoted phrases, NO site:
-  or field: syntax. Queries go straight to a sentence-embedding model, not a
-  keyword search engine.
+  CONTEXT above where it changes which treatment applies (e.g. "residential local
+  road pavement distress resurfacing" vs. "urban arterial pavement distress
+  resurfacing") — but only when that context is actually known; never fabricate a
+  classification/direction that wasn't given. Write as plain prose — NO boolean
+  operators (AND, OR, NOT), NO quoted phrases, NO site: or field: syntax, and
+  CRITICALLY no document/guide titles or standard codes (no "MUTCD", "NACTO",
+  "3B.18", "PROWAG", etc.) anywhere in this field. Queries go straight to a
+  sentence-embedding model — embedding a document title or code alongside the
+  defect description pulls the nearest-neighbor match toward that document's own
+  front matter/title chunks instead of its substantive content, which is exactly
+  the failure mode we're avoiding.
+- "likely_standard": the standard/guide name you believe governs this defect
+  (e.g. "MUTCD 3B.18", "PROWAG", "NACTO Urban Bikeway Design Guide"), or empty
+  string if unclear. This is for citation/logging only — it is NEVER combined
+  with retrieval_query.
 - "relevance_score": float 0.0–1.0. How directly supported is this gap by the
   identified issue (and, where used, the supporting audit detail)? Score guide:
     1.0 = issue explicitly names the defect, condition clearly stated
@@ -83,8 +91,8 @@ Rules:
   as a SEPARATE gap from worn centerline or lane markings (MUTCD 3A.01) — they
   have different standards and different safety impacts for pedestrians and
   cyclists in the shoulder zone.
-- Keep retrieval_query concise and include at least one standard name when the
-  relevant standard can be inferred from the issue or corpus list.
+- Keep retrieval_query concise and standard-name-free (see above). Put any
+  inferred standard name in likely_standard instead.
 - REJECT any gap that is purely maintenance-related or enforcement-dependent.
 - If an issue involves a PERMANENT element causing distraction or obstruction
   (billboards, fixed signs, overgrown trees), INCLUDE IT as a design gap — the
@@ -94,10 +102,11 @@ Rules:
 
 AVAILABLE CORPUS SOURCES (these are the actual files indexed in the vectorstore):
 {corpus_sources}
-When writing retrieval_query, prefer standard names that appear in this list.
-Match the defect type to the right source — pavement distress → FDOT files,
-markings/signs → MUTCD, accessibility → PROWAG/ADA, design → NACTO/AASHTO.
-If the right standard is not in the list, use the closest available one.
+When writing likely_standard, prefer standard names that appear in this list
+(do NOT put these in retrieval_query). Match the defect type to the right
+source — pavement distress → FDOT files, markings/signs → MUTCD, accessibility
+→ PROWAG/ADA, design → NACTO/AASHTO. If the right standard is not in the list,
+use the closest available one.
 
 STRUCTURED SIGNALS (parsed from vision JSON — use as hints, not limits):
 {signals}

@@ -428,6 +428,7 @@ def _extract_gaps_with_llm(llm, vision_description: str, infra: dict,
         gap_type = (gap.get("gap_type") or "").strip()
         evidence = (gap.get("evidence") or "").strip()
         issue_id = (gap.get("issue_id") or "").strip()
+        likely_standard = (gap.get("likely_standard") or "").strip()
         if not q:
             continue
 
@@ -455,7 +456,7 @@ def _extract_gaps_with_llm(llm, vision_description: str, infra: dict,
         if evidence:
             print(f"  [QueryRewriter] gap={gap_type!r} | issue={issue_id!r} | "
                   f"score={relevance_score:.2f} | evidence={evidence!r}")
-            print(f"    query={q!r}")
+            print(f"    query={q!r}" + (f" | likely_standard={likely_standard!r}" if likely_standard else ""))
         queries.append(q)
 
     queries = filter_gap_queries_against_hitl(

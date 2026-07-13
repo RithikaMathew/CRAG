@@ -197,7 +197,10 @@ def _score_balanced(alt: dict, global_evals: dict) -> float:
 def _score_conventional(alt: dict) -> float:
     score = float(alt.get("rag_confidence") or 0.0) * 5.0
     attacks = alt.get("skeptic_attacks_on_this") or []
-    score -= len([a for a in attacks if a and str(a).strip()]) * 1.5
+    score -= len([
+        a for a in attacks
+        if (a.get("text", "").strip() if isinstance(a, dict) else str(a).strip())
+    ]) * 1.5
     sources = alt.get("rag_sources") or []
     score += min(len(sources), 3) * 0.75
     if alt.get("_is_diversity_fallback"):
@@ -206,61 +209,6 @@ def _score_conventional(alt: dict) -> float:
         if (iv.get("track") or "").lower() == "compliance":
             score += 0.5
     return score
-
-
-def _build_pseudo_initial_alt(
-    architect_initial_recommendation: str,
-    interventions: list,
-    recommended_index: int,
-    alternatives: list,
-) -> dict | None:
-    """Wrap the Section-4 initial recommendation as an eligible candidate.
-
-    DEPRECATED PATH (flagged for review): per the architecture doc, §04 /
-    roadway_engineer_initial_recommendation() is no longer called
-    (node_architect stopped calling it — see persona_nodes.py). This function
-    is now ALWAYS called with architect_initial_recommendation="" from its
-    only call site (build_recommendation_tracks below). It will only return
-    a non-None pseudo-candidate when `interventions` is non-empty (see the
-    guard below) — at that point the candidate's "description" field is
-    empty, which is different from its old behavior (a real architect
-    write-up). This is intentional: removing the LLM call (per explicit
-    decision) means there is no text to put there anymore. Tracks that used
-    to have this as a scored fallback option now have one fewer candidate in
-    edge cases where the alternatives loop produced weak candidates — that
-    tradeoff was the explicit point of removing the call.
-    """
-    if not architect_initial_recommendation:
-        # architect_initial_recommendation is always "" now (node_architect no
-        # longer calls roadway_engineer_initial_recommendation). Injecting a
-        # pseudo-candidate with an empty description corrupts track scoring by
-        # adding a candidate whose only content is the recommended alternative's
-        # cross-section copy. Return None unconditionally when the field is
-        # empty — the caller (_build_recommendation_tracks) handles None safely.
-        return None
-    base = {}
-    if alternatives and 0 <= recommended_index < len(alternatives):
-        base = dict(alternatives[recommended_index])
-    return {
-        "_pseudo_initial": True,
-        "name": "Initial Architect Recommendation",
-        "description": architect_initial_recommendation,
-        # Shallow-copy mutable fields pulled from `base` (this session's fix).
-        # Previously these were handed through by reference: any future code
-        # that mutates them on the pseudo dict (e.g. an in-place normalization
-        # pass) would silently corrupt the REAL alternatives[recommended_index]
-        # entry too, since both would point at the same list/dict objects.
-        # Currently unreachable in practice (this function always returns None
-        # above while architect_initial_recommendation stays "") but fixing at
-        # the source rather than leaving a live landmine for when that changes.
-        "interventions": list(interventions) if interventions else list(base.get("interventions") or []),
-        "cross_section": list(base.get("cross_section") or []),
-        "persona_evaluations": dict(base.get("persona_evaluations") or {}),
-        "tradeoffs": base.get("tradeoffs") or "",
-        "rag_confidence": base.get("rag_confidence"),
-        "rag_sources": list(base.get("rag_sources") or []),
-        "skeptic_attacks_on_this": list(base.get("skeptic_attacks_on_this") or []),
-    }
 
 
 def _collect_evidence(alt: dict, track_key: str, global_evals: dict) -> list[str]:
@@ -273,8 +221,11 @@ def _collect_evidence(alt: dict, track_key: str, global_evals: dict) -> list[str
         if concern and concern.lower() not in ("not assessed.", "not assessed"):
             lines.append(f"Persona {pname.replace('_', ' ')}: {concern}")
     for atk in (alt.get("skeptic_attacks_on_this") or [])[:2]:
-        if atk and str(atk).strip():
-            lines.append(f"Skeptic objection: {str(atk).strip()}")
+        _atk_text = (atk.get("text", "").strip() if isinstance(atk, dict) else str(atk).strip())
+        if _atk_text:
+            _atk_source = atk.get("source") if isinstance(atk, dict) else None
+            _suffix = f" [source: {_atk_source}]" if _atk_source else ""
+            lines.append(f"Skeptic objection: {_atk_text}{_suffix}")
     if alt.get("rag_sources"):
         lines.append(f"Corpus sources: {', '.join(alt['rag_sources'][:3])}")
     trade = alt.get("tradeoffs") or ""
@@ -364,7 +315,6 @@ def _warn_zero_persona_variance(
 def build_recommendation_tracks(
     alternatives: list,
     persona_evaluations: dict | None = None,
-    architect_initial_recommendation: str = "",
     interventions: list | None = None,
     recommended_alternative_index: int = 0,
     architect_obs: list | None = None,
@@ -378,14 +328,12 @@ def build_recommendation_tracks(
         if _eligible_for_recommendation(alt)
     ]
 
-    pseudo = _build_pseudo_initial_alt(
-        architect_initial_recommendation,
-        interventions or [],
-        recommended_alternative_index,
-        alternatives or [],
-    )
-    if pseudo and _eligible_for_recommendation(pseudo):
-        candidates.append((-1, pseudo))
+    # _build_pseudo_initial_alt removed (dead code — always returned None
+    # since architect_initial_recommendation was always "" on every call
+    # path; confirmed via full-codebase trace). pseudo/initial_alt kept as
+    # explicit None below to preserve identical behavior in the
+    # `if initial_alt and idx != -1` guard further down.
+    pseudo = None
 
     if not candidates:
         return {"tracks": [], "architect_lean": {}, "differentiation_fallback": True,

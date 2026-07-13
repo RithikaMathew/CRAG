@@ -28,10 +28,13 @@ from .cards import (
 from persona_relevance import is_persona_relevant
 
 
+from dual_agents.formatter import _cross_section_for_alternative
+
+
 def _alt_cross_section_elements(alt: dict) -> list[dict]:
     """Return width-bearing cross-section elements from an alternative."""
     elements = [
-        el for el in (alt.get("cross_section") or [])
+        el for el in (_cross_section_for_alternative(alt) or [])
         if isinstance(el, dict) and el.get("label")
     ]
     if elements:
@@ -92,6 +95,42 @@ def _alt_cross_section_elements(alt: dict) -> list[dict]:
 
 
 
+def _build_appendix_g_interventions_md(interventions: list[dict]) -> str:
+    """Render the confirmed (post-HITL) intervention set as markdown:
+    title + description/rationale only, per explicit scope decision."""
+    if not interventions:
+        return ""
+    lines = []
+    for i, iv in enumerate(interventions, 1):
+        title = iv.get("title") or iv.get("name") or f"Intervention {iv.get('id', i)}"
+        body = (iv.get("rationale") or iv.get("description") or iv.get("desc") or "").strip()
+        lines.append(f"**{i}. {title}**")
+        if body:
+            lines.append(body)
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
+def _build_appendix_h_philosophies_md(design_space: dict | None) -> str:
+    """Render the full set of design philosophies Gemini generated for this
+    corridor (not just the one assigned per alternative) as markdown:
+    name + objective, per the same title+body convention as Appendix E."""
+    philosophies = (design_space or {}).get("_generated_philosophies") or []
+    if not philosophies:
+        return ""
+    lines = []
+    for i, phil in enumerate(philosophies, 1):
+        if not isinstance(phil, dict):
+            continue
+        name = phil.get("name") or f"Philosophy {i}"
+        objective = (phil.get("objective") or "").strip()
+        lines.append(f"**{i}. {name}**")
+        if objective:
+            lines.append(objective)
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
 def build_pdf(
     output_path:          str,
     query:                str,
@@ -110,17 +149,16 @@ def build_pdf(
     osm_context:          str  = "",
     design_alternatives:  list | None = None,
     recommended_alternative_index: int = 0,
-    architect_initial_recommendation: str = "",
     hitl_cross_section:   dict | None = None,
     design_space:         dict | None = None,
     recommendation_tracks: dict | None = None,
     persona_evaluations_current: dict | None = None,
     persona_evaluations_by_tier: dict | None = None,
     appendix_b_md:         str  = "",
-    appendix_c_md:         str  = "",
     appendix_d_md:         str  = "",
     appendix_e_md:         str  = "",
     appendix_f_md:         str  = "",
+    missing_alternatives:  list | None = None,
 ) -> None:
     """Build a fully-styled PDF report and write it to output_path."""
     doc = SimpleDocTemplate(
@@ -180,11 +218,11 @@ def build_pdf(
         ("4",  "Persona Evaluations"),
         ("5",  "Design Alternatives"),
         ("6",  "Architect's Final Recommendation"),
-        ("A-B", "Appendix B — Multi-Stakeholder Evaluation Summary"),
-        ("A-C", "Appendix C — Road Architect's Initial Observations"),
-        ("A-D", "Appendix D — Individual Persona Voices & Detailed Rationales"),
-        ("A-E", "Appendix E — Citation Evidence by Intervention"),
-        ("A-F", "Appendix F — Generation Metadata (Technical)"),
+        ("A-A", "Appendix A — Multi-Stakeholder Evaluation Summary"),
+        ("A-B", "Appendix B — Individual Persona Voices & Detailed Rationales"),
+        ("A-C", "Appendix C — Citation Evidence by Intervention"),
+        ("A-D", "Appendix D — Generation Metadata (Technical)"),
+        ("A-E", "Appendix E — Confirmed Interventions"),
     ]
     toc_st  = _s("toc_item", fontSize=9.5, textColor=DARK_BLUE, leading=16, leftIndent=10)
     toc_num = _s("toc_num",  fontSize=9.5, textColor=MID_BLUE,  leading=16,
@@ -357,9 +395,19 @@ def build_pdf(
 
     # ── SECTION 5: DESIGN ALTERNATIVES ───────────────────────────────────────
 
-    if design_alternatives or (design_space and design_space.get("markdown_table")):
+    if design_alternatives or (design_space and design_space.get("markdown_table")) or missing_alternatives:
         story.append(_banner("5.  DESIGN ALTERNATIVES", MID_BLUE))
         story.append(Spacer(1, 6))
+        if missing_alternatives:
+            story.append(_box(
+                "<b>Note:</b> one or more planned design alternatives could not "
+                "be generated this run, even after a retry. The alternatives "
+                "below are what remain.",
+                LIGHT_BLUE, ACCENT))
+            for _ma in missing_alternatives:
+                story.append(Paragraph(
+                    f"&bull; {_safe(str(_ma).replace('MISSING_ALTERNATIVE: ', ''))}", BULL))
+            story.append(Spacer(1, 8))
         if design_space and design_space.get("markdown_table"):
             story.append(_box(
                 "<b>Design Space Exploration</b> — objective-priority matrix "
@@ -386,14 +434,20 @@ def build_pdf(
                 desc = alt.get("description") or alt.get("emphasis") or ""
                 if desc:
                     story.append(Paragraph(f"Description: {_safe(desc)}", BODY))
-            emphasis = alt.get("emphasis") or ""
-            desc_ref = alt.get("description") or alt.get("emphasis") or ""
-            if emphasis and emphasis != desc_ref and not (i == 0 and is_rec):
-                story.append(Paragraph(f"Emphasis: {_safe(emphasis)}", BODY_L))
+            design_philosophy = alt.get("design_philosophy") or {}
+            if isinstance(design_philosophy, dict) and design_philosophy.get("name"):
+                _phil_name = _safe(str(design_philosophy["name"]))
+                _phil_obj = _safe(str(design_philosophy.get("objective") or ""))
+                if _phil_obj:
+                    story.append(Paragraph(
+                        f"<b>Design Philosophy: {_phil_name}</b> — {_phil_obj}", BODY_L))
+                else:
+                    story.append(Paragraph(
+                        f"<b>Design Philosophy: {_phil_name}</b>", BODY_L))
             design_specs = alt.get("design_specs") or alt.get("design_specifications") or ""
             if design_specs:
                 story.append(Paragraph(
-                    f"Design Specifications: {_safe(str(design_specs))}", BODY_L))
+                    f"<b>Design Specifications:</b> {_safe(str(design_specs))}", BODY_L))
             rag_evidence = alt.get("rag_evidence") or {}
             _alt_ivs_for_rag = alt.get("interventions") or []
             if _alt_ivs_for_rag:
@@ -408,8 +462,13 @@ def build_pdf(
                             if _iv_title.lower() in _k.lower() and _v and not str(_v).startswith("[Standard:"):
                                 _snippet = str(_v).strip()
                                 break
-                    if not _snippet:
-                        _snippet = "[No specific passage retrieved — standard practitioner knowledge]"
+                    # No real passage retrieved for this intervention — skip the
+                    # box entirely rather than rendering the placeholder text.
+                    # (The placeholder itself is still written upstream in
+                    # dual_retrieval/core.py for programmatic/debug use — this
+                    # only suppresses it from the PDF display.)
+                    if not _snippet or _snippet.startswith("[No specific passage retrieved"):
+                        continue
                     # Clean raw OCR/chunk artifacts before rendering
                     import re as _re
                     _snippet_clean = _re.sub(r"\s+", " ", _snippet).strip()
@@ -432,6 +491,8 @@ def build_pdf(
             elif isinstance(rag_evidence, dict):
                 for spec_label, evidence in rag_evidence.items():
                     if not evidence or not str(evidence).strip():
+                        continue
+                    if str(evidence).strip().startswith("[No specific passage retrieved"):
                         continue
                     import re as _re
                     ev_str = _re.sub(r"\s+", " ", str(evidence)).strip()
@@ -458,18 +519,77 @@ def build_pdf(
             rationale = alt.get("rationale") or alt.get("why_good") or ""
             if rationale:
                 story.append(Paragraph(
-                    f"Why this is a good solution: {_safe(rationale)}", BODY_L))
+                    f"<b>Why this is a good solution:</b> {_safe(rationale)}", BODY_L))
             tradeoffs = alt.get("tradeoffs") or ""
             if tradeoffs:
-                story.append(Paragraph(f"Trade-offs: {_safe(tradeoffs)}", BODY_L))
+                story.append(Paragraph(f"<b>Trade-offs:</b> {_safe(tradeoffs)}", BODY_L))
+            core_tradeoff = alt.get("core_tradeoff_oneliner") or ""
+            if core_tradeoff:
+                story.append(Paragraph(
+                    f"<b>Core trade-off:</b> {_safe(core_tradeoff)}", BODY_L))
             attacks = alt.get("skeptic_attacks_on_this") or []
             if attacks:
                 story.append(Paragraph("Skeptic attacks:", SUB))
                 for a in attacks[:8]:
-                    story.append(Paragraph(f"&bull; {_safe(a)}", BULL))
+                    _a_text = (a.get("text", "").strip() if isinstance(a, dict) else str(a).strip())
+                    if not _a_text:
+                        continue
+                    _a_source = a.get("source") if isinstance(a, dict) else None
+                    _a_line = f"&bull; {_safe(_a_text)}"
+                    if _a_source:
+                        _a_line += f" <i>(source: {_safe(str(_a_source))})</i>"
+                    story.append(Paragraph(_a_line, BULL))
             elif is_rec:
                 story.append(Paragraph(
                     "No significant issues raised (skeptic approved).", BODY_L))
+            _resolved = alt.get("attacks_resolved") or []
+            if _resolved:
+                story.append(Paragraph("Resolved by mediator:", SUB))
+                for _r in _resolved[:8]:
+                    _r_text = str(_r).strip() if _r else ""
+                    if not _r_text:
+                        continue
+                    story.append(Paragraph(f"&bull; {_safe(_r_text)}", BULL))
+            _mediator_sources = alt.get("mediator_sources_cited") or []
+            if _mediator_sources:
+                story.append(Paragraph("Mediator citations:", SUB))
+                for _ms in _mediator_sources:
+                    story.append(Paragraph(f"&bull; {_safe(str(_ms))}", BULL))
+            _verified = alt.get("verified_claims") or []
+            if _verified:
+                story.append(Paragraph(
+                    "<i>Note: geometry below reflects the initial concept. Mediator "
+                    "suggestions above are advisory refinements and are not yet applied "
+                    "to these numeric values.</i>", BODY_L))
+                story.append(Paragraph("Standards checks performed:", SUB))
+                for _vc in _verified[:8]:
+                    _vc_claim = (
+                        str(_vc.get("claim", "")).strip() if isinstance(_vc, dict) else ""
+                    )
+                    if not _vc_claim:
+                        continue
+                    _vc_result = _vc.get("result", "unverifiable") if isinstance(_vc, dict) else "unverifiable"
+                    _vc_label = (
+                        "contradicted — see skeptic attacks" if _vc_result == "contradicted"
+                        else "supported by corpus"
+                    )
+                    story.append(Paragraph(
+                        f"&bull; {_safe(_vc_claim)} <i>({_vc_label})</i>", BULL))
+            _mediator_reasoning = (alt.get("mediator_critique_summary")
+                                   or alt.get("critique_summary")
+                                   or alt.get("mediator_reasoning") or "")
+            if _mediator_reasoning:
+                story.append(Paragraph("Mediator's reasoning:", SUB))
+                story.append(Paragraph(_safe(str(_mediator_reasoning)), BODY_L))
+                story.append(Spacer(1, 3))
+            _xs_elements = _alt_cross_section_elements(alt)
+            if _xs_elements:
+                story.append(Paragraph("Proposed cross-section (Gemini):", SUB))
+                for _el in _xs_elements:
+                    story.append(Paragraph(
+                        f"&bull; {_safe(_el.get('label', ''))}: {_el.get('width_ft', 0):.1f} ft",
+                        BULL))
+                story.append(Spacer(1, 3))
             # Cross-section image rendering moved to Section 6 (Architect's Final
             # Recommendation) only — it no longer appears here in Section 5.
             # Inject persona_evaluations from persona_evaluations_by_tier if not already on alt
@@ -705,7 +825,7 @@ def build_pdf(
                     story.append(Paragraph(_safe(_t_rat), BODY))
                 _t_trades = _t_alt.get("tradeoffs") or ""
                 if _t_trades:
-                    story.append(Paragraph(f"Accepted tradeoffs: {_safe(_t_trades)}", BODY_L))
+                    story.append(Paragraph(f"<b>Accepted tradeoffs:</b> {_safe(_t_trades)}", BODY_L))
                 
                 if persona_evaluations_by_tier:
                     _tkey_normalized = "transitional" if _tkey == "balanced" else _tkey
@@ -733,7 +853,7 @@ def build_pdf(
                     story.append(Paragraph(_safe(_rec_rat), BODY))
                 _rec_trades = _rec.get("tradeoffs") or ""
                 if _rec_trades:
-                    story.append(Paragraph(f"Accepted tradeoffs: {_safe(_rec_trades)}", BODY_L))
+                    story.append(Paragraph(f"<b>Accepted tradeoffs:</b> {_safe(_rec_trades)}", BODY_L))
                 story.append(Spacer(1, 6))
 
     _segs = _split_consensus_segments(architect_consensus or "")
@@ -773,12 +893,15 @@ def build_pdf(
     # already used above for architect-consensus markdown segments, so this
     # matches existing formatting conventions rather than introducing a new
     # rendering approach.
+    appendix_g_md = _build_appendix_g_interventions_md(interventions)
+    appendix_h_md = _build_appendix_h_philosophies_md(design_space)
     _appendix_sections = [
-        ("Appendix B — Multi-Stakeholder Evaluation Summary", appendix_b_md),
-        ("Appendix C — Road Architect's Initial Observations", appendix_c_md),
-        ("Appendix D — Individual Persona Voices & Detailed Rationales", appendix_d_md),
-        ("Appendix E — Citation Evidence by Intervention", appendix_e_md),
-        ("Appendix F — Generation Metadata (Technical)", appendix_f_md),
+        ("Appendix A — Multi-Stakeholder Evaluation Summary", appendix_b_md),
+        ("Appendix B — Individual Persona Voices & Detailed Rationales", appendix_d_md),
+        ("Appendix C — Citation Evidence by Intervention", appendix_e_md),
+        ("Appendix D — Generation Metadata (Technical)", appendix_f_md),
+        ("Appendix E — Confirmed Interventions", appendix_g_md),
+        ("Appendix F — Design Philosophies Considered", appendix_h_md),
     ]
     for _appx_title, _appx_md in _appendix_sections:
         if not (_appx_md or "").strip():

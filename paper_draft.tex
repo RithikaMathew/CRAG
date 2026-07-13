@@ -1,4 +1,3 @@
-
 \documentclass[12pt,a4paper]{article}
 
 % ── Packages ──────────────────────────────────────────────────────────────────
@@ -10,7 +9,7 @@
 \usepackage{graphicx}
 \usepackage{hyperref}
 \usepackage{amsmath,amssymb}
-\usepackage{natbib}
+\usepackage[numbers]{natbib}
 \usepackage{enumitem}
 \usepackage{xcolor}
 \usepackage{tabularx}
@@ -19,6 +18,7 @@
 \usepackage{subcaption}
 \usepackage{multirow}
 \usepackage{balance}
+\usepackage{float}
 \usepackage{tikz}
 \usepackage{pgfplots}
 \pgfplotsset{compat=1.18}
@@ -79,7 +79,7 @@
 \maketitle
 
 \begin{abstract}
-Translating road safety research into practice remains a critical challenge in transportation engineering. Practitioners must navigate a fragmented landscape of standards (AASHTO, MUTCD, NACTO, FHWA, state DOT manuals), evaluate conflicting guidance, balance competing stakeholder needs, and produce contextually appropriate designs --- all while the underlying evidence base grows faster than any individual can track. This paper presents the \textbf{Complete Streets Advisory System (CSAS)}, a multi-agent Corrective Retrieval-Augmented Generation (CRAG) pipeline that addresses these challenges through: (1) a vision-to-intervention pipeline integrating street-view image analysis with hybrid dense/sparse retrieval from a curated corpus of 39 authoritative transportation standards documents; (2) a multi-persona evaluation framework in which six road-user personas critique designs from their lived-experience perspectives; (3) a skeptic-mediator design-alternatives loop that surfaces and resolves trade-offs between competing user needs; and (4) a human-in-the-loop mechanism that captures domain-expert corrections for reuse in future runs. Quantitative evaluation of retrieval quality, persona consistency, intervention quality, and HITL convergence is in progress; preliminary results demonstrate the system's feasibility on real-world road segments. The system---implemented as an open LangGraph pipeline---represents a step toward translational AI tools that augment rather than replace professional engineering judgment.
+Translating road safety research into practice remains a critical challenge in transportation engineering. Practitioners must navigate a fragmented landscape of standards (AASHTO, MUTCD, NACTO, FHWA, state DOT manuals), evaluate conflicting guidance, balance competing stakeholder needs, and produce contextually appropriate designs --- all while the underlying evidence base grows faster than any individual can track. This paper presents the \textbf{Complete Streets Advisory System (CSAS)}, a multi-agent Corrective Retrieval-Augmented Generation (CRAG) pipeline that addresses these challenges through: (1) a vision-to-intervention pipeline integrating street-view image analysis with hybrid dense/sparse retrieval from a curated corpus of 39 authoritative transportation standards documents; (2) a multi-persona evaluation framework in which six road-user personas critique designs from their lived-experience perspectives; (3) a skeptic-mediator design-alternatives pipeline that surfaces and resolves trade-offs between competing user needs; and (4) a human-in-the-loop mechanism that captures domain-expert corrections for reuse in future runs. Quantitative evaluation of retrieval quality, persona consistency, intervention quality, and HITL convergence is in progress; preliminary results demonstrate the system's feasibility on real-world road segments. The system---implemented as an open LangGraph pipeline---represents a step toward translational AI tools that augment rather than replace professional engineering judgment.
 \end{abstract}
 
 \tableofcontents
@@ -120,7 +120,7 @@ This paper makes the following contributions:
 \begin{enumerate}
   \item We present the \textbf{Complete Streets Advisory System (CSAS)}, an end-to-end RAG pipeline for complete streets design that integrates vision analysis, multi-persona evaluation, skeptic-mediator deliberation, and human-in-the-loop review.
   \item We introduce a \textbf{two-phase specialist agent} architecture in which domain-specific agents autonomously decide which tools to invoke (RAG retrieval, web search, or OpenStreetMap corridor data) based on the information available in their prompts, rather than relying on pre-wired tool calls.
-  \item We design a \textbf{skeptic-mediator alternatives loop} that generates spatially distinct design alternatives by enforcing orthogonality constraints and a minimum alternative count, ensuring meaningful stakeholder comparison.
+  \item We design a \textbf{skeptic-mediator design-alternatives pipeline} that generates spatially distinct design alternatives by enforcing high-level design philosophy diversity up front and running sequential stakeholder evaluations, skeptic critiques, and mediator refinements, while separating \textit{concept identity} from \textit{geometry} so that ROW-driven width repair never causes LLM concept drift.
   \item We develop a \textbf{content-quality filtering pipeline} for PDF-extracted transportation standards that rejects structural noise (TOC dot-leaders, numeric table dumps, header/footer fragments) before CRAG grading.
   \item We describe a \textbf{four-gate human-in-the-loop} mechanism with a shared \texttt{hitl\_correction\_memory} that propagates expert-confirmed facts to specialists and mediators within the same run, plus cross-run feedback reinjection.
 \end{enumerate}
@@ -175,151 +175,206 @@ Human corrections from every HITL gate are accumulated in a shared \texttt{hitl\
 Figure~\ref{fig:architecture} shows the end-to-end data flow. Figure~\ref{fig:phases} highlights the two-phase split and four HITL interrupts. Figure~\ref{fig:statemachine} shows the full compiled LangGraph (22 nodes). Figure~\ref{fig:hitl} details the HITL gate sequence and correction-memory propagation.
 
 % ── Figure 1: End-to-End Pipeline ─────────────────────────────────────────────
-\begin{figure}[ht]
+\begin{figure}[H]
   \centering
   \resizebox{\textwidth}{!}{%
-  \begin{tikzpicture}[node distance=0.55cm and 1.0cm]
+  \begin{tikzpicture}[
+      every node/.append style={text width=2.2cm},
+      >=Stealth
+    ]
 
-    % Inputs
-    \node[node_box=blue]                         (img)   {Street-View\\Image(s)};
-    \node[node_box=blue, right=0.9cm of img]     (query) {Natural-Language\\Query};
-    \node[store, right=0.9cm of query]           (osm)   {OSM Corridor\\Data};
+    % ---- Explicit grid: columns at x=0,3.4,6.8,10.2 ; rows 2.9cm apart
+    % (real node_box with \small\bfseries + drop shadow + 3-4 lines needs ~1.5cm height;
+    %  hitl_gate similar; store cylinder needs ~2.2cm — given extra clearance below it)
 
-    % Phase 1 — vision spine
-    \node[node_box=violet, below=0.75cm of img]   (vision) {Vision Analysis\\(Gemini Flash 2.5)};
-    \node[node_box=violet, right=0.9cm of vision](clar)   {Vision\\Clarification};
-    \node[hitl_gate, right=0.9cm of clar]        (vhitl)  {HITL \#1\\Vision\\\scriptsize interrupt};
+    % Row 1 — inputs
+    \node[node_box=blue]                at (0,0)    (img)   {Street-View\\Image(s)};
+    \node[node_box=blue]                at (3.4,0)  (query) {Natural-Language\\Query};
+    \node[store, minimum height=0.7cm]  at (6.8,0)  (osm)   {OSM Corridor\\Data};
 
-    \node[node_box=teal,  below=0.75cm of vision] (typ)    {Typology};
-    \node[node_box=teal,  right=0.9cm of typ]    (router) {Router};
-    \node[node_box=violet,right=0.9cm of router] (rewrite){Query Rewrite};
-    \node[node_box=orange,below=0.75cm of typ]    (crag)   {CRAG Retrieval\\(3-path hybrid)};
+    % Row 2 — vision spine (extra 0.5cm drop to clear the cylinder's bottom cap)
+    \node[node_box=violet]              at (0,-2.9)   (vision) {Vision Analysis\\(Gemini Flash 2.5)};
+    \node[node_box=violet]              at (3.4,-2.9) (clar)   {Vision\\Clarification};
+    \node[hitl_gate]                    at (6.8,-2.9) (vhitl)  {HITL \#1: Vision\\\scriptsize interrupt};
 
-    \node[node_box=green!60!black, right=0.9cm of crag] (idea) {Ideation};
-    \node[hitl_gate, right=0.9cm of idea]               (xhitl){HITL \#2\\Cross-Section\\\scriptsize interrupt};
-    \node[hitl_gate, below=0.75cm of crag]              (iihitl){HITL \#3\\Identified Issues\\\scriptsize interrupt};
+    % Row 3 — typology / routing
+    \node[node_box=teal]                at (0,-5.6)   (typ)    {Typology};
+    \node[node_box=teal]                at (3.4,-5.6) (router) {Router};
+    \node[node_box=violet]              at (6.8,-5.6) (rewrite){Query Rewrite};
 
-    % Phase 2
-    \node[node_box=gray!60!black, below=0.85cm of iihitl] (review){hitl\_review\\\scriptsize auto-approve};
-    \node[hitl_gate, right=1.0cm of review]               (phitl){HITL \#4\\Persona Select\\\scriptsize interrupt};
-    \node[node_box=green!60!black, right=1.0cm of phitl]  (spec)  {Specialist Agents\\(corridor-first RAG)};
-    \node[node_box=yellow!60!black, right=1.0cm of spec]  (alts)  {Design Alternatives\\(skeptic$\leftrightarrow$mediator)};
+    % Row 4 — retrieval / ideation
+    \node[node_box=orange]              at (0,-8.3)   (crag)   {CRAG Retrieval\\(3-path hybrid)};
+    \node[node_box=green!60!black]      at (3.4,-8.3) (idea)   {Ideation};
+    \node[hitl_gate]                    at (6.8,-8.3) (xhitl)  {HITL \#2: Cross-Section\\\scriptsize interrupt};
 
-    \node[node_box=cyan!60!black, below=0.85cm of review](pers) {Persona Eval\\(aggregate state)};
-    \node[decision, right=1.1cm of pers]                 (sup)  {Supervisor};
-    \node[redo_box, above=0.5cm of sup]                  (redo) {retrieval / typology /\\alternatives redo};
-    \node[node_box=cyan!60!black, right=1.2cm of sup]    (arch) {Architect};
-    \node[node_box=blue!60!black, below=0.85cm of pers]  (rep)  {Report\\Synthesis};
+    % Row 5 — issues gate / review
+    \node[hitl_gate]                    at (0,-11.0)   (iihitl){HITL \#3: Identified Issues\\\scriptsize interrupt};
+    \node[node_box=gray!60!black]       at (3.4,-11.0) (review){hitl\_review\\\scriptsize auto-approve};
+    \node[hitl_gate]                    at (6.8,-11.0) (phitl) {HITL \#4: Persona Select\\\scriptsize interrupt};
 
-    % Arrows
+    % Row 6 — Phase 2 specialists / alternatives
+    \node[node_box=green!60!black]      at (3.4,-13.9) (spec)  {Specialist Agents\\(corridor-first RAG)};
+    \node[node_box=yellow!60!black]     at (6.8,-13.9) (alts)  {Design Alternatives\\(5-philosophy pipeline)};
+
+    % Row 7 — evaluation / supervisor / architect
+    \node[node_box=cyan!60!black]       at (0,-16.6)   (pers) {Persona Eval\\(aggregate state)};
+    \node[decision]                     at (3.4,-16.6) (sup)  {Supervisor};
+    \node[node_box=cyan!60!black]       at (6.8,-16.6) (arch) {Architect};
+
+    % Row 8 — redo box / report
+    \node[redo_box]                     at (3.4,-19.3) (redo) {retrieval / typology /\\alternatives redo};
+    \node[node_box=blue!60!black]       at (6.8,-19.3) (rep)  {Report\\Synthesis};
+
+    % ====================== ARROWS ======================
+    % Row 1 -> Row 2
     \draw[arrow=blue]   (img)   -- (vision);
-    \draw[arrow=blue]   (query) |- (rewrite);
-    \draw[arrow=teal]   (osm)   |- (typ);
-    \draw[arrow=violet] (vision)--(clar)--(vhitl);
-    \draw[arrow=red!70!black] (vhitl)|-(typ);
-    \draw[arrow=teal]   (typ)--(router)--(rewrite);
-    \draw[arrow=violet](rewrite)|-(crag);
-    \draw[arrow=orange](crag)--(idea)--(xhitl);
-    \draw[arrow=red!70!black](xhitl)|-(iihitl);
+    \draw[arrow=blue]   (query) -- (clar);
+    \draw[arrow=teal]   (osm.south)   -- (vhitl.north);
+
+    % Row 2 internal + down to typology row
+    \draw[arrow=violet] (vision)--(clar);
+    \draw[arrow=violet] (clar)--(vhitl);
+    \draw[arrow=violet] (vision.south) -- ++(0,-0.5) -| (typ.north);
+    \draw[arrow=violet] (clar.south)   -- ++(0,-0.5) -| (router.north);
+    \draw[arrow=red!70!black] (vhitl.south) -- ++(0,-0.8) -| (typ.north);
+
+    % Row 3 internal + down to row 4
+    \draw[arrow=teal]   (typ)--(router);
+    \draw[arrow=teal]   (router)--(rewrite);
+    \draw[arrow=violet] (rewrite.south) -- ++(0,-0.8) -| (crag.north);
+
+    % Row 4 internal + down to row 5
+    \draw[arrow=orange](crag)--(idea);
+    \draw[arrow=orange](idea)--(xhitl);
+    \draw[arrow=red!70!black](xhitl.south) -- ++(0,-0.8) -| (iihitl.north);
+
+    % Row 5 internal + down to row 6
     \draw[arrow=gray!60!black](iihitl)--(review);
-    \draw[arrow=red!70!black](review)--(phitl)--(spec)--(alts);
-    \draw[arrow=yellow!60!black,dashed](alts.north) to[out=55,in=125,looseness=5]
-         node[label_sm,above]{skeptic$\to$mediator loop}(alts.north);
-    \draw[arrow=yellow!60!black](alts)|-(pers)--(sup);
-    \draw[arrow=gray!60!black,dashed](sup)--(redo);
-    \draw[arrow=gray!60!black,dashed](redo) to[bend left=18](sup);
+    \draw[arrow=red!70!black](review)--(phitl);
+    \draw[arrow=red!70!black](phitl.south) -- ++(0,-0.9) -| (alts.north);
+    \draw[arrow=red!70!black](phitl.south) -- ++(0,-0.9) -| (spec.north);
+
+    % Row 6 internal + down to row 7
+    \draw[arrow=green!60!black](spec)--(alts);
+    \node[label_sm, text width=2.2cm, align=left, anchor=west] at ([xshift=1.9cm]alts.east) {skeptic \& mediator\\refinement};
+
+    \draw[arrow=yellow!60!black](alts.south) -- ++(0,-0.9) -| (pers.north);
+
+    % Row 7 internal
+    \draw[arrow=cyan!60!black](pers)--(sup);
     \draw[arrow=cyan!60!black](sup)--node[label_sm,above]{proceed}(arch);
-    \draw[arrow=blue!60!black](arch)|-(rep);
-    % correction memory
-    \draw[arrow=red!70!black,dashed](vhitl.south) to[out=-30,in=150,looseness=0.8]
-         node[label_sm,left,align=center]{hitl\_correction\_\\memory}(spec.west);
+
+    % Row 7 -> Row 8
+    \draw[arrow=gray!60!black,dashed](sup.south) -- (redo.north);
+    \draw[arrow=gray!60!black,dashed]([xshift=-4pt]redo.north) to[bend left=20] ([xshift=-4pt]sup.south);
+    \draw[arrow=blue!60!black](arch)--(rep);
+
+    % correction memory: drop down right margin, cut below row 6, come back left and up into spec from below
+    \draw[arrow=red!70!black,dashed]
+         (vhitl.east) to[out=0,in=90] (10.2,-12.6)
+         -- (10.2,-15.0) -- (3.4,-15.0) -- (spec.south);
+    \node[label_sm, text=red!70!black, rotate=90, anchor=south] at ([xshift=2.1cm,yshift=-3.0cm]vhitl.east) {hitl\_correction\_memory};
 
   \end{tikzpicture}}
-  \caption{End-to-end CSAS pipeline (compiled). \textbf{Red} boxes are the four human-in-the-loop interrupts. Phase~1 pauses at vision, cross-section, and identified-issues gates; Phase~2 pauses at persona selection \emph{before} specialists run. Dashed red: \texttt{hitl\_correction\_memory} flows to specialists and mediator. Yellow self-loop: skeptic-mediator alternatives iteration.}
+  \caption{End-to-end CSAS pipeline (compiled). \textbf{Red} boxes are the four human-in-the-loop interrupts. Phase~1 pauses at vision, cross-section, and identified-issues gates; Phase~2 pauses at persona selection \emph{before} specialists run. Dashed red: \texttt{hitl\_correction\_memory} flows to specialists and mediator.}
   \label{fig:architecture}
 \end{figure}
 
 % ── Figure 1b: Two-Phase + HITL Gates ─────────────────────────────────────────
-\begin{figure}[ht]
+\begin{figure}[H]
   \centering
-  \begin{tikzpicture}[node distance=0.7cm and 1.4cm]
+  \begin{tikzpicture}[node distance=0.9cm and 2.0cm, >=Stealth]
 
-    \node[phase_box=blue!50!black, minimum width=5.8cm, minimum height=3.2cm] (p1) {};
-    \node[font=\small\bfseries, anchor=north west] at ([xshift=4pt,yshift=-4pt]p1.north west) {Phase 1};
-    \node[hitl_gate, below=0.3cm of p1.north, yshift=-0.2cm] (g1) {Vision HITL};
-    \node[hitl_gate, below=0.35cm of g1] (g2) {Cross-Section HITL};
-    \node[hitl_gate, below=0.35cm of g2] (g3) {Identified Issues HITL};
-    \node[node_box=orange, below=0.35cm of g3, font=\scriptsize] (cite) {Citation Verify\\(between phases)};
+    \node[phase_box=blue!50!black, minimum width=5.4cm, minimum height=5.6cm] (p1) {};
+    \node[font=\small\bfseries, anchor=north west] at ([xshift=6pt,yshift=-6pt]p1.north west) {Phase 1};
+    \node[hitl_gate, below=0.9cm of p1.north, yshift=-0.1cm, text width=2.6cm] (g1) {Vision HITL};
+    \node[hitl_gate, below=0.55cm of g1, text width=2.6cm] (g2) {Cross-Section HITL};
+    \node[hitl_gate, below=0.55cm of g2, text width=2.6cm] (g3) {Identified Issues HITL};
+    \node[node_box=orange, below=0.55cm of g3, font=\scriptsize, text width=2.6cm] (cite) {Citation Verify\\(between phases)};
 
-    \node[phase_box=green!50!black, right=1.6cm of p1, minimum width=5.8cm, minimum height=3.2cm] (p2) {};
-    \node[font=\small\bfseries, anchor=north west] at ([xshift=4pt,yshift=-4pt]p2.north west) {Phase 2};
-    \node[hitl_gate, below=0.3cm of p2.north, yshift=-0.2cm] (g4) {Persona HITL};
-    \node[node_box=green!60!black, below=0.35cm of g4] (sp) {Specialists};
-    \node[node_box=yellow!60!black, below=0.35cm of sp] (al) {Alternatives Loop};
-    \node[node_box=cyan!60!black, below=0.35cm of al] (out) {Architect + Report};
+    \node[phase_box=green!50!black, right=3.6cm of p1, minimum width=5.4cm, minimum height=5.6cm] (p2) {};
+    \node[font=\small\bfseries, anchor=north west] at ([xshift=6pt,yshift=-6pt]p2.north west) {Phase 2};
+    \node[hitl_gate, below=0.9cm of p2.north, yshift=-0.1cm, text width=2.6cm] (g4) {Persona HITL};
+    \node[node_box=green!60!black, below=0.55cm of g4, text width=2.6cm] (sp) {Specialists};
+    \node[node_box=yellow!60!black, below=0.55cm of sp, text width=2.6cm] (al) {Alternatives Pipeline};
+    \node[node_box=cyan!60!black, below=0.55cm of al, text width=2.6cm] (out) {Architect + Report};
 
-    \draw[arrow=black, very thick] (p1.east) -- node[label_sm,above]{resume} (p2.west);
-    \draw[arrow=red!70!black,dashed] (g1.east) to[bend left=15] node[label_sm,above]{memory} (g4.west);
-    \draw[arrow=red!70!black,dashed] (g2.east) to[bend left=8]  (sp.east);
-    \draw[arrow=red!70!black,dashed] (g3.east) to[bend left=5]  (al.east);
+    % main resume arrow: routed well above the gate boxes so it never touches them
+    \draw[arrow=black, very thick] ([yshift=0.5cm]p1.east) -- node[label_sm,above]{resume} ([yshift=0.5cm]p2.west);
+
+    % memory arrows: each starts at a gate's east edge and ends at the TOP edge of its target
+    % (not the side, so arrowheads never land on the target's text)
+    \draw[arrow=red!70!black,dashed] (g1.east) to[out=0,in=160] (g4.north west);
+    \draw[arrow=red!70!black,dashed] (g2.east) to[out=0,in=160] (sp.north west);
+    \draw[arrow=red!70!black,dashed] (g3.east) to[out=0,in=160] (al.north west);
+    \node[label_sm, red!70!black] at ([xshift=0.1cm,yshift=0.35cm]$(p1.east)+(1.8,0)$) {memory};
 
   \end{tikzpicture}
   \caption{Two-phase execution model and four HITL gates. Corrections from gates 1--3 are stored in \texttt{hitl\_correction\_memory} and injected into Phase~2 specialist and mediator prompts. Gate~4 confirms which personas (including Freight Driver) are evaluated before specialists run.}
   \label{fig:phases}
 \end{figure}
 
+\clearpage
+
 % ── Figure 2: LangGraph State Machine (22 nodes) ──────────────────────────────
-\begin{figure}[ht]
+\begin{figure}[H]
   \centering
-  \resizebox{0.95\textwidth}{!}{%
-  \begin{tikzpicture}[node distance=0.42cm and 2.0cm]
+  \resizebox{!}{0.85\textheight}{%
+  \begin{tikzpicture}[every node/.append style={text width=2.4cm}, >=Stealth, node distance=0.32cm and 2.2cm]
 
-    % Left spine — Phase 1
+    % ---- Left column — Phase 1 (top to bottom)
     \node[node_box=blue]                            (start) {START};
-    \node[node_box=violet, below=0.42cm of start]   (n_vis) {vision};
-    \node[node_box=violet, below=0.42cm of n_vis]   (n_clar){vision\_clarif.};
-    \node[hitl_gate,       below=0.42cm of n_clar]  (n_vh)  {vision\_hitl};
-    \node[node_box=teal,   below=0.42cm of n_vh]    (n_typ) {typology};
-    \node[node_box=teal,   below=0.42cm of n_typ]   (n_rt)  {router};
-    \node[node_box=violet, below=0.42cm of n_rt]    (n_qr)  {query\_rewrite};
-    \node[node_box=orange, below=0.42cm of n_qr]    (n_cr)  {crag\_retrieval};
-    \node[node_box=green!60!black, below=0.42cm of n_cr] (n_id) {ideation};
-    \node[hitl_gate,       below=0.42cm of n_id]    (n_xh)  {cross\_sect\_hitl};
-    \node[node_box=cyan!60!black, below=0.42cm of n_xh](n_ii) {identified\_issues};
-    \node[hitl_gate,       below=0.42cm of n_ii]    (n_iih) {issues\_hitl};
-    \node[node_box=gray!60!black, below=0.42cm of n_iih](n_hr) {hitl\_review};
+    \node[node_box=violet, below=0.32cm of start]   (n_vis) {vision};
+    \node[node_box=violet, below=0.32cm of n_vis]   (n_clar){vision\_\\clarif.};
+    \node[hitl_gate,       below=0.32cm of n_clar]  (n_vh)  {vision\_hitl};
+    \node[node_box=teal,   below=0.32cm of n_vh]    (n_typ) {typology};
+    \node[node_box=teal,   below=0.32cm of n_typ]   (n_rt)  {router};
+    \node[node_box=violet, below=0.32cm of n_rt]    (n_qr)  {query\_\\rewrite};
+    \node[node_box=orange, below=0.32cm of n_qr]    (n_cr)  {crag\_\\retrieval};
+    \node[node_box=green!60!black, below=0.32cm of n_cr] (n_id) {ideation};
+    \node[hitl_gate,       below=0.32cm of n_id]    (n_xh)  {cross\_sect\_\\hitl};
+    \node[node_box=cyan!60!black, below=0.32cm of n_xh](n_ii) {identified\_\\issues};
+    \node[hitl_gate,       below=0.32cm of n_ii]    (n_iih) {issues\_hitl};
+    \node[node_box=gray!60!black, below=0.32cm of n_iih](n_hr) {hitl\_review};
 
-    % Right column — Phase 2
-    \node[hitl_gate,       right=2.2cm of n_hr]     (n_ph)  {persona\_hitl};
-    \node[node_box=green!60!black, above=0.42cm of n_ph](n_sp) {specialist\_agents};
-    \node[node_box=yellow!60!black, above=0.42cm of n_sp](n_al){design\_alternatives};
-    \node[node_box=cyan!60!black, above=0.42cm of n_al] (n_pe) {persona\_eval};
-    \node[decision, above=0.5cm of n_pe]            (n_su)  {supervisor};
-    \node[redo_box, right=1.2cm of n_su]            (n_redo){redo nodes};
-    \node[node_box=cyan!60!black, above=0.55cm of n_su](n_ar) {architect};
-    \node[node_box=blue!60!black, above=0.42cm of n_ar](n_rp) {synthesize\_report};
-    \node[node_box=blue, above=0.42cm of n_rp]      (n_end){END};
+    % ---- Right column — Phase 2 (top to bottom, SAME direction as left column — no up/down flip)
+    \node[hitl_gate,                 right=2.6cm of n_vis] (n_ph)  {persona\_hitl};
+    \node[node_box=green!60!black,   below=0.32cm of n_ph] (n_sp)  {specialist\_\\agents};
+    \node[node_box=yellow!60!black,  below=0.32cm of n_sp] (n_al)  {design\_\\alternatives};
+    \node[node_box=cyan!60!black,    below=0.32cm of n_al] (n_pe)  {persona\_eval};
+    \node[decision,                  below=0.32cm of n_pe, text width=1.6cm] (n_su)  {supervisor};
+    \node[redo_box,  right=0.5cm of n_su, text width=1.5cm]           (n_redo){redo nodes};
+    \node[node_box=cyan!60!black,    below=0.32cm of n_su] (n_ar)  {architect};
+    \node[node_box=blue!60!black,    below=0.32cm of n_ar] (n_rp)  {synthesize\_\\report};
+    \node[node_box=blue,             below=0.32cm of n_rp] (n_end) {END};
 
+    % ---- Phase 1 internal chain
     \foreach \a/\b in {start/n_vis,n_vis/n_clar,n_clar/n_vh,n_vh/n_typ,n_typ/n_rt,
                        n_rt/n_qr,n_qr/n_cr,n_cr/n_id,n_id/n_xh,n_xh/n_ii,n_ii/n_iih,n_iih/n_hr}
       \draw[arrow=black] (\a) -- (\b);
 
-    \draw[arrow=black] (n_hr) -- (n_ph) -- (n_sp) -- (n_al) -- (n_pe) -- (n_su);
-    \draw[arrow=gray!60!black,dashed] (n_su) -- (n_redo);
-    \draw[arrow=gray!60!black,dashed] (n_redo) to[bend right=22] (n_su);
+    % ---- Bridge from Phase 1 to Phase 2 (explicit, single clean elbow, labelled)
+    \draw[arrow=black, very thick] (n_hr.east) -- ++(1.0,0) |- node[label_sm,pos=0.85,above]{resume} (n_ph.west);
+
+    % ---- Phase 2 internal chain (same downward direction as left column)
+    \draw[arrow=black] (n_ph) -- (n_sp) -- (n_al) -- (n_pe) -- (n_su);
+    \draw[arrow=gray!60!black,dashed] (n_su.east) -- (n_redo.west);
+    \draw[arrow=gray!60!black,dashed] (n_redo.south) to[bend left=35] (n_su.south east);
     \draw[arrow=black] (n_su) -- (n_ar) -- (n_rp) -- (n_end);
-    \draw[arrow=yellow!60!black,dashed] (n_al.east) to[out=15,in=-15,looseness=4]
-      node[label_sm,right,align=left]{skeptic$\to$\\mediator}(n_al.east);
+
+    \node[label_sm,right=0.1cm of n_al,align=left, text width=1.4cm]{skeptic \&\\mediator};
 
     \node[label_sm, left=0.1cm of n_vh, text=red!70!black]  {interrupt};
     \node[label_sm, left=0.1cm of n_xh, text=red!70!black]  {interrupt};
     \node[label_sm, left=0.1cm of n_iih,text=red!70!black]  {interrupt};
-    \node[label_sm, right=0.1cm of n_ph,text=red!70!black]  {interrupt};
+    \node[label_sm, above=0.05cm of n_ph, text=red!70!black]  {interrupt};
 
   \end{tikzpicture}}
-  \caption{Compiled LangGraph (22 nodes). Red nodes are \texttt{interrupt\_before} gates. \texttt{hitl\_review} auto-approves interventions. \texttt{persona\_hitl} runs before \texttt{specialist\_agents} so persona selection is meaningful. The supervisor may backtrack to redo nodes before \texttt{architect}.}
+  \caption{Compiled LangGraph (22 nodes). Red nodes are \texttt{interrupt\_before} gates. \texttt{hitl\_review} auto-approves interventions, then execution resumes into Phase~2 at \texttt{persona\_hitl}, which runs before \texttt{specialist\_agents} so persona selection is meaningful. The supervisor may backtrack to redo nodes before \texttt{architect}.}
   \label{fig:statemachine}
 \end{figure}
+
+\clearpage
 
 \subsection{Pipeline Nodes}
 
@@ -327,23 +382,23 @@ Figure~\ref{fig:architecture} shows the end-to-end data flow. Figure~\ref{fig:ph
 
 \textbf{Typology, Router, Query Rewrite, CRAG Retrieval:} Typology classification and agent routing select which specialist personas are relevant. The query rewriter extracts design-gap queries; CRAG retrieval runs three hybrid paths (gap queries, vision semantic, transformation queries) with RRF fusion, cross-encoder reranking, structural noise filtering, and LLM grading.
 
-\textbf{Ideation + HITL \#2--\#3:} Generates compliance and innovation interventions from vision, RAG chunks, OSM data, and prior-run feedback. \texttt{cross\_section\_hitl} confirms geometry (ROW, lane count, element widths) and caches \texttt{vision\_estimated\_existing\_row\_ft} once per corridor. \texttt{identified\_issues} generates Road-Architect issue cards; \texttt{identified\_issues\_hitl} surfaces clarifying questions for uncertain vision features, accepts expert corrections, and reconciles stale interventions (e.g., downgrading ``install crosswalk'' when the expert confirms crosswalks already exist).
+\textbf{Ideation + HITL \#2--\#3:} Generates compliance and innovation interventions from vision, RAG chunks, OSM data, and prior-run feedback. \texttt{cross\_section\_hitl} confirms geometry (ROW, lane count, element widths) and caches \texttt{vision\_estimated\_existing\_row\_ft} once per corridor. \texttt{identified\_issues} generates Road-Architect issue cards; \texttt{identified\_issues\_hitl} surfaces clarifying questions for uncertain vision features, accepts expert corrections, and reconciles stale interventions, with a enforced order of resolution that prioritizes expert-labeled directional orientation (e.g., confirming lane directionality before applying one-way signage fixes).
 
 \textbf{Phase Boundary:} After Phase~1, per-intervention citation verification runs against the local RAG corpus (and Tavily when needed) before Phase~2 resumes.
 
 \textbf{HITL \#4 + Specialist Agents:} \texttt{persona\_hitl} lists personas to evaluate (Freight Driver included by default); the expert can add or remove personas \emph{before} specialists run. Each specialist uses a two-phase architecture (Section~\ref{sec:specialist}): Phase~1 forms corridor-focused RAG queries with a required \texttt{relevance\_reason}; Phase~2 assesses proposed interventions with tool results and \texttt{hitl\_correction\_memory} injected as ground truth.
 
-\textbf{Skeptic-Mediator Loop:} Generates $\geq$3 spatially distinct alternatives with policy-fingerprint deduplication, ROW repair-before-reject feasibility, and one-way element filtering in both Phase~1 ideation and Phase~2 generation (Section~\ref{sec:alternatives}).
+\textbf{Linear Alternative Pipeline:} Generates exactly 5 distinct alternatives aligned with pre-inferred design philosophies, utilizing ROW repair-before-reject feasibility and one-way element filtering (Section~\ref{sec:alternatives}). Concept identity (name, rationale, design philosophy) is decided once and held fixed; a dedicated geometry-only repair routine iterates on width allocations in isolation so that ROW-driven regeneration never causes the underlying design concept to drift.
 
 \textbf{Persona Evaluation + Supervisor:} \texttt{persona\_evaluation} writes aggregate \texttt{persona\_evaluations} to pipeline state (distinct from per-alternative scores stored during the alternatives loop). The supervisor dynamically routes to \texttt{proceed}, \texttt{retry\_retrieval}, \texttt{retry\_typology}, or \texttt{retry\_alternatives}.
 
-\textbf{Architect + Report:} Synthesizes markdown and PDF reports with three recommendation tracks explicitly linked to generated alternatives. Cross-section before/after schematics appear in the markdown report; the PDF omits the redundant before/after section in favor of per-alternative diagrams with legends.
+\textbf{Architect + Report:} Synthesizes markdown and PDF reports with three recommendation tracks explicitly linked to generated alternatives. Cross-section before/after schematics appear in the markdown report; the PDF omits the redundant before/after section in favor of per-alternative diagrams with legends. The PDF generator extracts and displays key reasoning fields verbatim for each alternative, including the \texttt{core\_tradeoff\_oneliner}, mediator citations (\texttt{mediator\_sources\_cited}), the mediator's text-based suggestions and reasoning (\texttt{mediator\_reasoning}), and the Gemini-proposed cross-section elements. In addition, standard RAG placeholder strings (e.g. ``[No specific passage retrieved...]'') are suppressed in the generated PDF to maintain a high-density, professional document presentation. Concepts that exhaust geometry repair are not silently discarded; they are surfaced in the report as a "near-miss" section so reviewers can see why an otherwise promising design was dropped.
 
 \subsection{Implemented vs. Aspirational Capabilities}
 
 Table~\ref{tab:capabilities} distinguishes between currently implemented capabilities and aspirational features.
 
-\begin{table}[ht]
+\begin{table}[H]
   \centering
   \caption{Implemented capabilities versus aspirational features.}
   \label{tab:capabilities}
@@ -355,10 +410,10 @@ Table~\ref{tab:capabilities} distinguishes between currently implemented capabil
     Multi-modal analysis & Street-view image + text & Video + LiDAR + GIS integration \\
     Standards corpus & 39 US-centric PDFs (FDOT, FHWA, NACTO, AASHTO, MUTCD, PROWAG, BSAP, and others) & International standards + real-time web updates \\
     Persona evaluation & 6 fixed personas with hand-crafted profiles & Crowd-sourced persona calibration + e-bike/robotaxi personas \\
-    Design alternatives & Skeptic-mediator loop (min.~3 alternatives) & Human-preferred alternative seeding + multi-objective optimization \\
+    Design alternatives & Skeptic-mediator 5-philosophy pipeline with concept/geometry separation & Human-preferred alternative seeding + multi-objective optimization \\
     Human-in-the-loop & Four interrupt gates (vision, cross-section, issues, personas); \texttt{hitl\_correction\_memory} & Structured rule extraction + active learning \\
     Cost estimation & Removed (v2.6) --- no validated cost database & RS Means integration + lifecycle cost analysis \\
-    Cross-section validation & HITL-confirmed ROW anchor; cached existing-width sum; repair-before-reject ROW gate; ASCII legends on diagrams & OCR/LayoutLM for diagram verification \\
+    Cross-section validation & HITL-confirmed ROW anchor; cached existing-width sum; repair-before-reject ROW gate; ASCII legends on diagrams; phantom-width double-counting patched & OCR/LayoutLM for diagram verification \\
     Equity analysis & Category-based intervention grouping & Demographic overlay + environmental justice screening \\
     Real-world deployment & Single-image analysis at $\approx$12s runtime & Real-time corridor analysis + API service \\
     \bottomrule
@@ -381,10 +436,12 @@ where $R$ is the set of rankers (dense and sparse), $r(d)$ is the rank of docume
 
 A cross-encoder reranker (\texttt{cross-encoder/ms-marco-MiniLM-L-6-v2}) re-scores the top candidates before CRAG grading. The cross-encoder captures fine-grained semantic interaction between query and document that bi-encoder embeddings miss, which is particularly valuable for standards text where a single sentence may be highly relevant to a query that does not share its vocabulary.
 
+\textbf{Standard-Free Query Formulation:} A key refinement in our RAG query engineering is the strict decoupling of structural metadata from query text. Traditionally, queries constructed to address design gaps appended target standard names (e.g., "MUTCD", "NACTO", "PROWAG") to the search string. However, sentence-embedding models tend to map standard names and chapter codes (e.g., "3B.18") directly to document front matter, tables of contents, or introductory chunks, rather than the substantive design guidelines. To mitigate this nearest-neighbor bias, our query formulation restricts the \texttt{retrieval\_query} to standard-free prose describing the physical defect and proposed fix alone (e.g., "missing crosswalk markings high-visibility treatment" instead of "missing crosswalk markings MUTCD 3B.18"). Inferred standard references are segregated into a dedicated \texttt{likely\_standard} field used solely for citation logging and post-retrieval verification, and are never sent to the embedding model.
+
 Figure~\ref{fig:retrieval} shows the retrieval pipeline in detail, including the three retrieval paths, RRF fusion, reranking, noise filtering, and CRAG grading.
 
 % ── Figure 3: Retrieval Pipeline ──────────────────────────────────────────────
-\begin{figure}[ht]
+\begin{figure}[H]
   \centering
   \begin{tikzpicture}[node distance=0.5cm and 1.0cm]
 
@@ -486,7 +543,7 @@ Each specialist agent employs a two-phase decision process, shown in Figure~\ref
 
 \textbf{Phase 1---Corridor-Focused Tool Selection:} The agent receives the \emph{full} vision description, typology, OSM context, clarifications, and \texttt{hitl\_correction\_memory}---but \textbf{not} proposed interventions. It must form queries from corridor observations in its domain and return a JSON list where each entry includes a mandatory \texttt{relevance\_reason}; calls without a domain-specific reason are discarded:
 
-\begin{lstlisting}[language=JSON,frame=single,numbers=none,basicstyle=\ttfamily\small]
+\begin{lstlisting}[frame=single,numbers=none,basicstyle=\ttfamily\small]
 [{"tool": "rag", "query": "PROWAG detectable warning surface ramp",
   "relevance_reason": "Older-adult agent needs ramp surface standard because
    vision text is unclear on curb-ramp presence."}]
@@ -495,7 +552,7 @@ Each specialist agent employs a two-phase decision process, shown in Figure~\ref
 \textbf{Phase 2---Structured Assessment:} The full shared context (including interventions) plus tool outputs is provided. The agent produces edits, objections, relevance classification, and justification grounded in retrieved evidence.
 
 % ── Figure 4: Specialist Agent Two-Phase Architecture ─────────────────────────
-\begin{figure}[ht]
+\begin{figure}[H]
   \centering
   \begin{tikzpicture}[node distance=0.7cm and 1.2cm]
 
@@ -549,7 +606,7 @@ This architecture is motivated by the observation that not all agents need all t
 
 Table~\ref{tab:agents} summarizes typical tool usage patterns across agents and typologies.
 
-\begin{table}[ht]
+\begin{table}[H]
   \centering
   \caption{Typical Phase 1 tool selection by specialist agent and road typology. $\bullet$ = typically invoked; $\circ$ = sometimes invoked; -- = rarely/never invoked.}
   \label{tab:agents}
@@ -570,68 +627,64 @@ Table~\ref{tab:agents} summarizes typical tool usage patterns across agents and 
   \end{tabularx}
 \end{table}
 
-\subsection{Design Alternatives Loop}
+\subsection{Design Alternatives Pipeline}
 \label{sec:alternatives}
 
-The skeptic-mediator loop generates spatially distinct design alternatives through iterative refinement. Figure~\ref{fig:altloop} shows the loop structure.
+The design alternatives pipeline generates spatially distinct, constraint-compliant complete streets alternatives through a structured linear sequence. A central architectural principle---adopted after observing LLM concept drift during early ROW-repair iterations---is the separation of \textit{concept identity} from \textit{geometry}: each alternative's name, rationale, and design philosophy are decided once, while a dedicated geometry-only repair routine subsequently iterates on width allocations alone, without re-invoking the concept-generation LLM call. Figure~\ref{fig:altloop} shows the pipeline structure.
 
-% ── Figure 5: Skeptic-Mediator Loop ───────────────────────────────────────────
-\begin{figure}[ht]
+% ── Figure 5: Design Alternatives Pipeline ────────────────────────────────────
+\begin{figure}[H]
   \centering
-  \begin{tikzpicture}[node distance=0.8cm and 1.4cm]
+  \begin{tikzpicture}[
+      node distance=0.6cm and 1.2cm,
+      every node/.append style={text width=2.8cm, align=center},
+      >=Stealth
+    ]
 
-    \node[node_box=green!60!black] (optA) {Option A\\(Specialist\\Consensus)};
+    \node[node_box=blue] (context) {Corridor Context\\(Vision, OSM, Typology, Issues)};
 
-    \node[node_box=orange, below=0.8cm of optA] (personas_sc) {Persona Scoring\\(per alternative)};
+    \node[node_box=violet, below=0.6cm of context] (philo) {Philosophy Inference\\(Gemini)\\Infer 5 distinct philosophies};
 
-    \node[node_box=red, below=0.8cm of personas_sc] (skeptic_n) {Skeptic Agent\\Attack};
+    \node[node_box=green!60!black, below=0.6cm of philo] (concepts) {Concept Creation\\(Gemini)\\5 Draft Alternatives\\(Geometry + Trade-offs)};
 
-    \node[decision, below=0.8cm of skeptic_n] (stall) {Stall?\\(Jaccard $>0.5$,\\$\geq$3 rounds)};
+    \node[node_box=orange, below=0.6cm of concepts] (pevals) {Persona Evaluation\\(Qwen)\\Parallel stakeholder reviews};
 
-    \node[node_box=yellow!60!black, right=2.0cm of stall] (mediator_n) {Mediator Agent\\Generate Next Alt\\(Orthogonality\\Constraint)};
+    \node[node_box=red, below=0.6cm of pevals] (skeptic) {Skeptic Critique\\(Qwen)\\Identify flaws vs. intentional tradeoffs};
 
-    \node[decision, below=0.8cm of stall] (conv) {Converged?\\(0 attacks\\$+\geq$3 alts)};
+    \node[node_box=yellow!60!black, below=0.6cm of skeptic] (mediator) {Mediator Refinement\\(Qwen)\\Constraint-aware editor\\(suggestions, citations)};
 
-    \node[node_box=blue!60!black, below=0.8cm of conv] (recommend) {Recommend\\Best Alt};
-
-    % Stall detail
-    \node[node_box=gray!60!black, left=2.0cm of stall] (stall_out) {Force\\Convergence};
+    \node[node_box=blue!60!black, below=0.6cm of mediator] (output) {Final Alternatives\\(Option A + 5 Refined Concepts)};
 
     % Arrows
-    \draw[arrow=green!60!black] (optA)       -- (personas_sc);
-    \draw[arrow=orange]         (personas_sc) -- (skeptic_n);
-    \draw[arrow=red]            (skeptic_n)   -- (stall);
-    \draw[arrow=gray!60!black]  (stall)       -- node[label_sm, above]{Yes} (stall_out);
-    \draw[arrow=gray!60!black]  (stall_out)   |- (conv);
-    \draw[arrow=red]            (stall)       -- node[label_sm, right]{No} (conv);
-    \draw[arrow=yellow!60!black](conv) -- node[label_sm, above]{No} (mediator_n);
-    \draw[arrow=yellow!60!black](mediator_n)  |- (personas_sc);
-    \draw[arrow=blue!60!black]  (conv)        -- node[label_sm, right]{Yes} (recommend);
-
-    % loop annotation
-    \node[label_sm, right=0.1cm of mediator_n, yshift=0.6cm]
-      {New alt must differ\\from all prior alts};
+    \draw[arrow=blue] (context) -- (philo);
+    \draw[arrow=violet] (philo) -- (concepts);
+    \draw[arrow=green!60!black] (concepts) -- (pevals);
+    \draw[arrow=orange] (pevals) -- (skeptic);
+    \draw[arrow=red] (skeptic) -- (mediator);
+    \draw[arrow=yellow!60!black] (mediator) -- (output);
 
   \end{tikzpicture}
-  \caption{Skeptic-mediator design alternatives loop. Personas score each alternative; the skeptic attacks; the mediator generates the next alternative with an orthogonality constraint. Stall detection (Jaccard similarity $>0.5$ on attack sets across $\geq$3 consecutive rounds) forces early convergence to prevent loop oscillation.}
+  \caption{Linear design alternatives generation pipeline. The system infers exactly 5 distinct philosophies upfront using corridor context, drafts concept layouts for each via Gemini, and runs them sequentially through Qwen-based persona evaluation, skeptic critique, and mediator refinement (editing text suggestions without mutating base geometry).}
   \label{fig:altloop}
 \end{figure}
 
-The algorithm proceeds as follows:
+The pipeline proceeds through the following sequential stages:
 
 \begin{enumerate}
-  \item \textbf{Option A} is built from specialist consensus and approved interventions.
-  \item For each alternative, a \textbf{skeptic} agent attacks the current design, identifying physical constraints, stakeholder objections, and regulatory violations.
-  \item A \textbf{mediator} agent generates the next alternative, addressing the skeptic's attacks while respecting the orthogonality constraint: each alternative must vary at least one spatial axis (bike facility type/width, pedestrian realm width, curb-access lane presence) from all prior alternatives.
-  \item \textbf{Convergence} terminates when the skeptic raises zero unresolved attacks AND a minimum of 3 alternatives has been generated.
-  \item \textbf{Stall detection} uses Jaccard similarity on attack word sets: if $\geq 3$ consecutive rounds produce $>50\%$ pairwise overlap, the loop is forced to converge. This prevents the mediator from making cosmetic changes that fail to satisfy the skeptic, causing indefinite oscillation.
+  \item \textbf{Philosophy Generation:} Gemini evaluates the corridor context (existing conditions, typology, goals, constraints) to infer exactly 5 distinct, mutually exclusive design philosophies (e.g., Transit Mall, Shared Space, Active Transport Focus, Freight Priority, and Balanced Complete Streets) appropriate for the road segment.
+  \item \textbf{Alternative Creation:} Gemini generates initial concept drafts (cross-section layout, description, rationale, core trade-offs) for each of the 5 philosophies. Decoupling design diversity from iteration history prevents concept duplication while reducing API cost.
+  \item \textbf{Persona Evaluation:} The 6 road-user stakeholder personas evaluate each concept draft in parallel, identifying lived-experience concerns and comfort scores.
+  \item \textbf{Skeptic Critique:} Qwen critiques each concept draft using the persona assessments. The skeptic is explicitly instructed to distinguish between intentional trade-offs required by the philosophy (e.g. reduced transit speed in a shared street) and actual engineering or safety violations.
+  \item \textbf{Mediator Refinement:} Qwen mediator acts as a constraint-aware "editor". It addresses the skeptic's valid critiques by appending textual suggestions and design specifications to the concept (with supporting citations retrieved from the corpus) while strictly preserving the concept's assigned philosophy, without mutating the base geometry.
 \end{enumerate}
+
+\textbf{Visualizing Design Alternatives:} To produce clean, technical cross-section schematics for the final planning report, CSAS translates each alternative's geometric allocation (elements and widths) into a structured text prompt for a text-to-image generator. To prevent typical multi-modal hallucination where elements are drawn out of scale, our prompt engineering enforces strict proportional rendering guidelines (e.g. a 6-ft sidewalk must be visually 60\% the width of a 10-ft travel lane) and requires explicit text labels for all elements with their exact widths. The generated prompt is automatically saved to a dedicated local log directory (\texttt{logs/prompts/gemini\_cross\_section\_image}) for debugging and auditability.
 
 The orthogonality constraint ensures each alternative represents a genuinely different spatial trade-off. For a four-lane arterial, the loop might generate: (a) \textit{Parking-to-Bike Conversion}, (b) \textit{Lane Reduction with Pedestrian Realm}, and (c) \textit{Transit-Priority Reallocation}---each allocating the same 80-foot ROW differently.
 
 One-way road constraints are enforced at three levels: (1) hard constraint blocks in the mediator prompt; (2) \texttt{\_strip\_oneway\_incompatible\_elements} in both Phase~1 ideation and Phase~2 alternatives; and (3) post-generation filtering of center-turn/transit elements on one-way corridors.
 
-ROW feasibility uses a \textbf{repair-before-reject} policy: before-after-width (BAW) infeasibility triggers a cross-section rescale pass; alternatives are rejected only if repair cannot close the gap within $\pm$2~ft of the HITL-confirmed ROW.
+ROW feasibility uses a \textbf{repair-before-reject} policy: before-after-width (BAW) infeasibility triggers a cross-section rescale pass via a dedicated \texttt{repair\_geometry\_only} routine that iterates on widths alone, holding concept identity fixed; alternatives are rejected only if repair cannot close the gap within $\pm$2~ft of the HITL-confirmed ROW. A recent fix to the available-width computation removed a phantom-width double-count in which recovered one-way-filter width was being added back into the available ROW budget without the corresponding underfill validation, which had been silently exhausting regeneration attempts and dropping otherwise-viable concepts; dropped concepts are now surfaced in the report as a near-miss section rather than discarded.
 
 \subsection{Multi-Persona Evaluation}
 
@@ -645,7 +698,7 @@ Six road-user personas evaluate the current design and each proposed alternative
 
 Each persona also provides a \texttt{key\_concern} and \texttt{recommendation} to the architect. Persona profiles are described in Table~\ref{tab:personas}.
 
-\begin{table}[ht]
+\begin{table}[H]
   \centering
   \caption{Persona profiles used in the multi-persona evaluation framework.}
   \label{tab:personas}
@@ -686,7 +739,7 @@ The RAG evaluation framework comprises seven distinct quality gates applied in s
 CSAS uses four synchronous HITL interrupts (\texttt{interrupt\_before} in LangGraph) plus a cross-run correction store. Figure~\ref{fig:hitl} shows the gate sequence and memory propagation.
 
 % ── Figure 6: HITL Gates + Correction Memory ───────────────────────────────────
-\begin{figure}[ht]
+\begin{figure}[H]
   \centering
   \begin{tikzpicture}[node distance=0.55cm and 1.2cm]
 
@@ -710,10 +763,10 @@ CSAS uses four synchronous HITL interrupts (\texttt{interrupt\_before} in LangGr
     \draw[arrow=orange] (mem) |- (med);
     \draw[arrow=blue!60!black,dashed] (g1.west) to[out=180,in=180,looseness=0.6] (next.west);
 
-    \node[label_sm, left=0.1cm of g1] {prepend correction\\to vision\_desc};
-    \node[label_sm, left=0.1cm of g2] {confirm ROW,\\cache existing sum};
-    \node[label_sm, left=0.1cm of g3] {clarify uncertain\\features; reconcile IVs};
-    \node[label_sm, left=0.1cm of g4] {confirm/add/remove\\personas};
+    \node[label_sm, left=0.1cm of g1, align=right, text width=2.0cm] {prepend correction\\to vision\_desc};
+    \node[label_sm, left=0.1cm of g2, align=right, text width=2.0cm] {confirm ROW,\\cache existing sum};
+    \node[label_sm, left=0.1cm of g3, align=right, text width=2.0cm] {clarify uncertain\\features; reconcile IVs};
+    \node[label_sm, left=0.1cm of g4, align=right, text width=2.0cm] {confirm/add/remove\\personas};
 
   \end{tikzpicture}
   \caption{Four HITL gates and \texttt{hitl\_correction\_memory} propagation. Gates~1--3 run in Phase~1; Gate~4 runs at the start of Phase~2 before specialists. Memory entries are injected into specialist and mediator prompts; vision corrections also reinject via feedback chunks on future runs.}
@@ -722,8 +775,8 @@ CSAS uses four synchronous HITL interrupts (\texttt{interrupt\_before} in LangGr
 
 \begin{enumerate}
   \item \textbf{Vision HITL:} Expert confirms or corrects the vision audit. Non-replace corrections prepend an authoritative header to \texttt{vision\_desc} and append to \texttt{hitl\_correction\_memory}.
-  \item \textbf{Cross-section HITL:} Expert confirms element widths, lane count, and directionality. \texttt{confirmed\_row\_ft} becomes the sole ROW anchor; \texttt{vision\_estimated\_existing\_row\_ft} is cached once.
-  \item \textbf{Identified-issues HITL:} Uncertain vision features surface as clarifying questions before deficiencies are finalized. Expert corrections update issues and trigger intervention reconciliation (e.g., ``install crosswalk'' $\rightarrow$ ``upgrade existing crosswalk'' when crosswalks are confirmed present).
+  \item \textbf{Cross-section HITL:} Expert confirms element widths, lane count, and directionality. \texttt{confirmed\_row\_ft} becomes the sole ROW anchor; \texttt{vision\_estimated\_existing\_row\_ft} is cached once. To resolve potential corridor directionality conflicts, the gate explicitly enforces a directionality check: if the corridor directionality is unconfirmed (e.g. not previously verified or not confidently inferred from OSM), the review prompt blocks execution and requires the reviewer to input \texttt{oneway=yes} or \texttt{oneway=no} (or confirm a valid OSM default), preventing silent default fallbacks that previously led to geometric inconsistencies downstream.
+  \item \textbf{Identified-issues HITL:} Uncertain vision features surface as clarifying questions before deficiencies are finalized. Expert corrections update issues and trigger intervention reconciliation (e.g., ``install crosswalk'' $\rightarrow$ ``upgrade existing crosswalk'' when crosswalks are confirmed present). Identified issues are automatically sorted by priority (High, Medium, Low) to improve the reviewer's cognitive scanning speed and prioritization.
   \item \textbf{Persona HITL:} Expert confirms which of six personas (including Freight Driver) are evaluated---\emph{before} specialist agents run, so downstream scoring matches human intent.
   \item \textbf{Cross-run reuse:} Prior approved/rejected interventions and judge-extracted rules reinject into ideation via \texttt{feedback\_store.jsonl} and \texttt{judge\_log.jsonl}.
 \end{enumerate}
@@ -770,7 +823,7 @@ The persona evaluation mechanism (fast-path via \texttt{specialist\_outputs\_to\
 
 \textbf{Text-Only RAG Constraint:} The current RAG pipeline primarily extracts and retrieves information from text-based sources. Image-to-text conversion for detailed design documents (e.g., cross-sections embedded in PDFs or scanned plans) is not fully integrated due to computational cost and processing time constraints. As a result, rich visual design information—such as geometric layouts and cross-section inspiration—may not be fully captured.
 
-\textbf{Contextual Blind Spots (Political and Financial Constraints):} The system does not inherently capture political, regulatory, or financial feasibility constraints unless they are explicitly mentioned in the user query or included in retrieved documents. This limits the model’s ability to fully reflect real-world implementation constraints in transportation design recommendations.
+\textbf{Contextual Blind Spots (Political and Financial Constraints):} The system does not inherently capture political, regulatory, or financial feasibility constraints unless they are explicitly mentioned in the user query or included in retrieved documents. This limits the model's ability to fully reflect real-world implementation constraints in transportation design recommendations.
 
 
 \textbf{Persona Homogenization Risk:} Despite mitigation measures, the LLM-simulated personas may still exhibit residual homogenization---producing socially desirable responses rather than genuine persona-specific assessments. This is an open problem in LLM persona simulation \cite{argyle2023}.
@@ -792,7 +845,7 @@ The persona evaluation mechanism (fast-path via \texttt{specialist\_outputs\_to\
 
 This paper presented the Complete Streets Advisory System, a multi-agent RAG pipeline for evidence-based road design with stakeholder persona evaluation. The system addresses five persistent challenges identified by the NAS 2024 report: fragmented guidance, limited evidence base, insufficient practitioner training, stakeholder trade-off management, and the gap between research and practice.
 
-The implemented system contributes: (1) a hybrid retrieval architecture (dense + BM25 + RRF) with structural noise filtering and CRAG grading tailored for transportation standards corpora; (2) a two-phase specialist agent architecture that autonomously selects retrieval tools per domain and road context; (3) a skeptic-mediator alternatives loop with enforced orthogonality constraints and Jaccard-based stall detection that produces spatially distinct design alternatives; and (4) a human-in-the-loop correction mechanism that reuses expert edits across pipeline runs without model retraining.
+The implemented system contributes: (1) a hybrid retrieval architecture (dense + BM25 + RRF) with structural noise filtering and CRAG grading tailored for transportation standards corpora; (2) a two-phase specialist agent architecture that autonomously selects retrieval tools per domain and road context; (3) a skeptic-mediator alternatives pipeline with enforced orthogonality constraints, concept/geometry separation, and 5-philosophy strategic diversity that produces spatially distinct, ROW-feasible design alternatives; and (4) a human-in-the-loop correction mechanism that reuses expert edits across pipeline runs without model retraining.
 
 Quantitative evaluation of retrieval quality, persona consistency, intervention quality, and HITL convergence is in progress. The system represents a step toward translational AI tools that augment---rather than replace---professional engineering judgment. By combining retrieval-grounded generation with multi-stakeholder evaluation, dynamic supervisor routing, and persistent human feedback, CSAS demonstrates a viable path for integrating AI decision support into the complex, value-laden practice of transportation design.
 

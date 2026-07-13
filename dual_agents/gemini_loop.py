@@ -1,7 +1,7 @@
 """Gemini-driven design-alternatives generation loop.
 
 Replaces the alternative-AUTHORING step of the old Qwen-mediator loop
-(`loop.run_design_alternatives_loop`) with Gemini per change-plan §4, while
+(formerly `loop.run_design_alternatives_loop` — confirmed fully removed from loop.py, no remaining definition or callers) with Gemini per change-plan §4, while
 reusing everything else unchanged:
 
   - `_init_loop_variables` (loop.py)      -> baseline context / option_a
@@ -53,18 +53,21 @@ from .loop import _init_loop_variables, _finalize_alternatives
 _GEMINI_CONCEPT_MODELS = ["gemini-3.5-flash", "gemini-3.1-flash-lite"]
 
 
-def _summarize_specialist_recommendations(active_ivs: list, max_items: int = 8, max_chars: int = 2500) -> str:
-    """Renders specialist-produced interventions (already RAG-grounded against
-    NACTO/MUTCD/GSDG by the specialist agents) into short bullets for the
-    Gemini concept prompt, so alternative generation is grounded in the same
-    standards the specialists already retrieved — rather than running a
-    second, possibly-divergent RAG pass inside this loop.
+def _summarize_intervention_recommendations(active_ivs: list, max_items: int = 8, max_chars: int = 2500) -> str:
+    """Renders RAG-grounded interventions into short bullets for the Gemini
+    concept prompt, so alternative generation stays grounded in the same
+    standards attached at intervention-generation time.
 
-    Field names are defensive/best-guess since the intervention schema lives
-    in feasibility.py / loop.py (not available in this session) — check the
-    .get() keys below against your actual `active_ivs` items and adjust if
-    your schema uses different field names (e.g. if citations live under a
-    different key than tried here).
+    Field names matched against dual_personas/generation.py's
+    generate_interventions() schema (dual_personas/prompts.py) —
+    specialist agents were removed; interventions are now generated
+    directly via RAG in dual_personas, and citation lives in
+    'standard_cited' (document name, optionally + section) with
+    'rag_sourced_detail' carrying the specific measurement/threshold/section
+    text pulled from the retrieved chunk. Both may legitimately be 'n/a' —
+    generation.py's prompt enforces a strict anti-fabrication rule against
+    inventing section numbers, so 'n/a' here means no RAG grounding was
+    found for that intervention, not a bug.
     """
     if not active_ivs:
         return ""
@@ -72,14 +75,14 @@ def _summarize_specialist_recommendations(active_ivs: list, max_items: int = 8, 
     for iv in active_ivs[:max_items]:
         if not isinstance(iv, dict):
             continue
-        title = iv.get("title") or iv.get("name") or "Untitled intervention"
-        rationale = (iv.get("rationale") or iv.get("description") or "").strip()
+        title = iv.get("title") or "Untitled intervention"
+        rationale = (iv.get("description") or "").strip()
         if len(rationale) > 180:
             rationale = rationale[:180] + "…"
-        citation = (
-            iv.get("citation") or iv.get("source") or iv.get("standard_ref")
-            or iv.get("rag_source") or ""
-        )
+        standard = (iv.get("standard_cited") or "").strip()
+        detail = (iv.get("rag_sourced_detail") or "").strip()
+        citation_parts = [p for p in (standard, detail) if p and p.lower() != "n/a"]
+        citation = " — ".join(citation_parts)
         line = f"  - {title}"
         if rationale:
             line += f": {rationale}"
@@ -142,7 +145,7 @@ def _resolve_cross_section_image_b64(image_path: str = None, image_inputs: list 
     return b64, "image/jpeg"  # _prep_image_b64 always re-encodes as JPEG
 
 
-def _gemini_concept_generate(parts: list, api_key: str = None, models: list = None):
+def _gemini_concept_generate(parts: list, api_key: str = None, models: list = None, temperature: float = 0.5):
     """POSTs to the Gemini generateContent REST endpoint, same mechanics as
     dual_vision._gemini_generate, scoped to this module's own fallback chain.
     Returns (text, model_used). Raises RuntimeError if every model fails —
@@ -154,7 +157,7 @@ def _gemini_concept_generate(parts: list, api_key: str = None, models: list = No
     models = models or _GEMINI_CONCEPT_MODELS
     payload = {
         "contents": [{"parts": parts}],
-        "generationConfig": {"temperature": 0.4},
+        "generationConfig": {"temperature": temperature},
     }
 
     last_error = ""
@@ -182,47 +185,135 @@ def _gemini_concept_generate(parts: list, api_key: str = None, models: list = No
     raise RuntimeError(last_error or "All Gemini concept models failed")
 
 
-def _persona_priority_line(personas: list) -> str:
-    """Builds the 'what to maximize' guidance from the corridor's actual
-    active personas, instead of a fixed bike/pedestrian/curbside/transit/
-    green checklist repeated regardless of typology. If no persona list is
-    available (e.g. an older call site that hasn't been updated to pass one),
-    falls back to the prior generic phrasing rather than raising, so this is
-    non-breaking for any caller that doesn't yet supply `personas`.
+def _infer_corridor_philosophies(
+    vision_desc: str, query: str, xsec_context: str,
+    identified_issues: list, typology: str,
+    intervention_recs_txt: str = "",
+    persona_evaluations_current: dict = None,
+    community_context: dict = None,
+) -> list:
+    """Uses Gemini to evaluate the corridor context and generate exactly 5
+    distinct, mutually exclusive design philosophies appropriate for the corridor.
 
-    Deliberately does not hardcode a persona->design-element mapping (e.g.
-    "Cyclist -> bike space") — that mapping doesn't live in this file and
-    guessing it here would just reintroduce a different memorized list. The
-    model is given the actual persona names and asked to reason from their
-    needs directly.
+    intervention_recs_txt: RAG-grounded specialist interventions (same summary
+    _build_concept_prompt receives) so philosophy selection is standards-aware,
+    not invented from vision+issues alone.
+    persona_evaluations_current: Pass A (current-conditions) persona evaluations
+    only — deliberately never loop-time/proposed evaluations, to avoid the
+    model writing philosophies that flatter a persona's scoring criteria
+    rather than reflecting an honest corridor trade-off.
+    community_context: externally supplied land-use/priority dict, previously
+    computed but never threaded into either Gemini prompt.
     """
-    if not personas:
-        return (
-            "protected bike space, pedestrian realm, curbside/loading access, "
-            "transit priority, or green infrastructure/stormwater"
-        )
-    readable = ", ".join(str(p).replace("_", " ") for p in personas)
-    return (
-        f"whichever allocation best serves the corridor's actual active "
-        f"personas ({readable}) — not a generic checklist item that may not "
-        f"apply to this corridor"
+    typology_line = f"\nCORRIDOR TYPOLOGY: {typology}\n" if typology else ""
+    issues_txt = "\n".join(
+        f"  - {i.get('title', i) if isinstance(i, dict) else i}"
+        for i in (identified_issues or [])
+    ) or "  (none captured)"
+    intervention_line = (
+        "\nSPECIALIST-RECOMMENDED INTERVENTIONS (RAG-grounded against NACTO/MUTCD/GSDG "
+        "— consider which philosophies these interventions would naturally support):\n"
+        f"{intervention_recs_txt}\n"
+        if intervention_recs_txt else ""
     )
+    persona_line = ""
+    if persona_evaluations_current:
+        concerns = []
+        for p_name, p_eval in persona_evaluations_current.items():
+            concern = (p_eval or {}).get("key_concern") if isinstance(p_eval, dict) else None
+            if concern:
+                concerns.append(f"  - {p_name}: {concern}")
+        if concerns:
+            persona_line = (
+                "\nCURRENT-CONDITIONS PERSONA CONCERNS (baseline, before any redesign — use "
+                "only to decide which philosophies are worth considering, not to predict how "
+                "a specific design will later score):\n" + "\n".join(concerns) + "\n"
+            )
+    community_line = f"\nCOMMUNITY CONTEXT / PRIORITIES:\n{community_context}\n" if community_context else ""
+
+    prompt = (
+        "You are an expert urban planner evaluating a corridor for a Complete Streets redesign.\n\n"
+        f"USER'S PLANNING GOAL: {query or '(not specified)'}\n"
+        f"{typology_line}\n"
+        f"EXISTING CONDITIONS (from vision + OSM):\n{vision_desc}\n"
+        f"{xsec_context}\n\n"
+        f"IDENTIFIED ISSUES:\n{issues_txt}\n"
+        f"{intervention_line}"
+        f"{persona_line}"
+        f"{community_line}\n"
+        "Based strictly on this corridor's constraints, geometry, and context, generate exactly "
+        "5 distinct, viable design philosophies or optimization objectives. Each philosophy "
+        "must represent a genuinely different strategic approach (e.g., Transit Mall, Shared Space, "
+        "High-Speed Throughput, Active Transport Corridor, Pedestrian Plaza, Freight Priority) "
+        "rather than just minor striping variations of the same Complete Street template. Do not "
+        "invent philosophies that are physically absurd for this specific corridor type.\n\n"
+        "Return ONLY a JSON list of dictionaries with no markdown fences or preamble:\n"
+        "[\n"
+        "  {\n"
+        '    "name": "<short name of the philosophy>",\n'
+        '    "objective": "<what this philosophy optimizes for, and what it willingly trades away>"\n'
+        "  },\n"
+        "  ...\n"
+        "]"
+    )
+    parts = [{"text": prompt}]
+    _log_prompt("gemini_infer_philosophies", prompt)
+    _FALLBACK_PHILOSOPHIES = [
+        {"name": "Balanced Complete Street", "objective": "Equitably balance space for all modes."},
+        {"name": "Active Transport Focus", "objective": "Maximize protected space for cyclists and pedestrians."},
+        {"name": "Transit & Throughput", "objective": "Prioritize transit speed, reliability, and general traffic flow."},
+        {"name": "Pedestrian Plaza", "objective": "Convert space into a pedestrian-first, shared social environment."},
+        {"name": "Freight & Local Access", "objective": "Optimize for loading zones, freight movement, and local access."}
+    ]
+
+    if not identified_issues:
+        print("  [GeminiLoop] ⚠ identified_issues is empty — philosophy inference will "
+              "run without issue context. Check that architect_obs is populated in state.")
+
+    def _attempt() -> list:
+        text, _ = _gemini_concept_generate(parts, temperature=0.7)
+        philo_list = _extract_json_object(text)
+        if isinstance(philo_list, list) and len(philo_list) >= 1:
+            return philo_list[:5]
+        return []
+
+    result = []
+    try:
+        result = _attempt()
+    except Exception as e:
+        print(f"  [GeminiLoop] ⚠ Philosophy inference failed: {e}")
+
+    if len(result) < 5:
+        print(f"  [GeminiLoop] ⚠ Only {len(result)} philosophies returned — retrying once "
+              f"(no padding with fake philosophies).")
+        try:
+            retry_result = _attempt()
+            if len(retry_result) > len(result):
+                result = retry_result
+        except Exception as e:
+            print(f"  [GeminiLoop] ⚠ Philosophy inference retry failed: {e}")
+
+    if not result:
+        print("  [GeminiLoop] ⚠ Philosophy inference failed twice — using fallback philosophies.")
+        return list(_FALLBACK_PHILOSOPHIES)
+
+    if len(result) < 5:
+        print(f"  [GeminiLoop] ⚠ Proceeding with only {len(result)} philosophies after retry "
+              f"(fewer than 5, not padded — real rounds only).")
+
+    return result
 
 
 def _build_concept_prompt(
-    round_num: int,
     vision_desc: str,
     query: str,
     xsec_context: str,
     identified_issues: list,
     row_ft: float,
     oneway: bool,
-    prior_names: list,
-    prior_tradeoffs: list,
-    prior_critiques: list,
+    target_philosophy: dict,
     typology: str = "",
-    specialist_recs_txt: str = "",
-    personas: list = None,
+    intervention_recs_txt: str = "",
 ) -> str:
     typology_line = f"\nCORRIDOR TYPOLOGY: {typology}\n" if typology else ""
     issues_txt = "\n".join(
@@ -230,14 +321,14 @@ def _build_concept_prompt(
         for i in (identified_issues or [])
     ) or "  (none captured)"
 
-    specialist_block = (
-        f"\nSPECIALIST-RECOMMENDED INTERVENTIONS (already grounded against "
-        f"NACTO/MUTCD/GSDG by the specialist agents — treat these as your "
+    intervention_block = (
+        f"\nRAG-GROUNDED INTERVENTIONS (attached at intervention-generation time "
+        f"against NACTO/MUTCD/GSDG — treat these as your "
         f"primary design vocabulary; you may combine, prioritize, or omit "
         f"them based on the planning goal, but any omission should be a "
         f"deliberate trade-off you can defend, not an oversight):\n"
-        f"{specialist_recs_txt}\n"
-        if specialist_recs_txt else ""
+        f"{intervention_recs_txt}\n"
+        if intervention_recs_txt else ""
     )
 
     row_line = (
@@ -248,22 +339,6 @@ def _build_concept_prompt(
         "narrow the overall envelope. Every proposal is a REALLOCATION of that "
         "same width."
     )
-
-    history = ""
-    if prior_names:
-        pairs = "\n".join(
-            f"  {i+1}. \"{n}\" — core trade-off: {t or '(not captured)'} | "
-            f"critique it drew: {c or '(none)'}"
-            for i, (n, t, c) in enumerate(zip(prior_names, prior_tradeoffs, prior_critiques))
-        )
-        history = (
-            f"\n\nCONCEPTS ALREADY GENERATED THIS SESSION — your concept MUST be a "
-            f"genuinely different allocation choice, not a refinement of any of these:\n"
-            f"{pairs}\n"
-            f"Do not repeat the core trade-off of any concept above. Pick a different "
-            f"element to maximize this round — {_persona_priority_line(personas)}, "
-            f"and hasn't been used yet in a prior concept above."
-        )
 
     oneway_line = (
         "\nThis corridor is ONE-WAY. Do not propose medians, refuge islands, "
@@ -279,20 +354,25 @@ def _build_concept_prompt(
         "defect, not a design choice."
     )
 
+    philosophy_block = (
+        f"\nASSIGNED PHILOSOPHY: {target_philosophy.get('name', 'Unknown')}\n"
+        f"OBJECTIVE: {target_philosophy.get('objective', 'Unknown')}\n"
+        "Optimize STRICTLY for this assigned philosophy. Accept meaningful trade-offs "
+        "for non-target user groups. Personas are stakeholders whose reactions will be "
+        "evaluated later, but they are NOT all optimization targets for this concept.\n"
+    )
+
     return (
-        f"You are a senior Complete Streets designer generating design "
-        f"alternative concept #{round_num} of 5 for this corridor.\n\n"
+        f"You are a senior Complete Streets designer generating a design "
+        f"alternative concept for this corridor.\n\n"
         f"USER'S PLANNING GOAL: {query or '(not specified)'}\n"
         f"{typology_line}\n"
         f"EXISTING CONDITIONS (from vision + OSM):\n{vision_desc}\n"
         f"{xsec_context}\n\n"
         f"IDENTIFIED ISSUES:\n{issues_txt}\n"
-        f"{specialist_block}\n"
-        f"{row_line}{oneway_line}{history}\n\n"
-        f"Reallocate the fixed right-of-way to maximize ONE clear priority — "
-        f"{_persona_priority_line(personas)}. The classic pattern is: hold "
-        f"total width constant, decide what wins and what gives up space to "
-        f"fund it. Every element's width must sum to the fixed ROW.\n\n"
+        f"{intervention_block}\n"
+        f"{row_line}{oneway_line}\n"
+        f"{philosophy_block}\n"
         f"Respond with ONLY a JSON object, no markdown fences, no preamble:\n"
         "{\n"
         '  "name": "<short concept name>",\n'
@@ -351,17 +431,16 @@ def _concept_to_intervention(concept: dict, round_num: int) -> dict:
 
 
 def _generate_concept_via_gemini(
-    round_num, vision_desc, query, xsec_context, identified_issues,
-    row_ft, oneway, prior_names, prior_tradeoffs, prior_critiques,
+    vision_desc, query, xsec_context, identified_issues,
+    row_ft, oneway, target_philosophy,
     cross_section_image_b64=None, cross_section_image_mime_type="image/jpeg",
-    typology="", specialist_recs_txt="", personas=None,
+    typology="", intervention_recs_txt="", round_num=1,
 ):
     """Returns (concept_dict, model_name) or (None, error_str) on total failure."""
     prompt = _build_concept_prompt(
-        round_num, vision_desc, query, xsec_context, identified_issues,
-        row_ft, oneway, prior_names, prior_tradeoffs, prior_critiques,
-        typology=typology, specialist_recs_txt=specialist_recs_txt,
-        personas=personas,
+        vision_desc, query, xsec_context, identified_issues,
+        row_ft, oneway, target_philosophy,
+        typology=typology, intervention_recs_txt=intervention_recs_txt,
     )
     parts = []
     if cross_section_image_b64:
@@ -385,7 +464,6 @@ def _generate_concept_via_gemini(
 
 def run_gemini_design_alternatives_loop(
     interventions: list,
-    specialist_outputs: list,
     vision_desc: str = "",
     typology: str = "",
     query: str = "",
@@ -403,7 +481,8 @@ def run_gemini_design_alternatives_loop(
     cross_section_image_b64: str = None,
     image_path: str = None,
     image_inputs: list = None,
-    personas: list = None,
+    persona_evaluations_current: dict = None,
+    community_context: dict = None,
 ) -> tuple:
     """Up-to-5-round Gemini concept-generation loop. Each round: Gemini
     authors a concept (round skipped, no fallback, if both Gemini models
@@ -422,10 +501,10 @@ def run_gemini_design_alternatives_loop(
     log_lines = []
     clarification_answers = clarification_answers or {}
     active_ivs, row_ft, oneway, dot, xsec_context, option_a = _init_loop_variables(
-        interventions, specialist_outputs, cross_section, osm_data, state_dot,
+        interventions, cross_section, osm_data, state_dot,
         typology=typology, hitl_lane_count=hitl_lane_count,
     )
-    specialist_recs_txt = _summarize_specialist_recommendations(active_ivs)
+    intervention_recs_txt = _summarize_intervention_recommendations(active_ivs)
 
     if cross_section_image_b64:
         _img_b64, _img_mime = cross_section_image_b64, "image/jpeg"
@@ -440,29 +519,45 @@ def run_gemini_design_alternatives_loop(
     else:
         log_lines.append("Multimodal concept generation: no image resolved — running text-only.")
 
-    alternatives: list = []
-    prior_names: list = []
-    prior_tradeoffs: list = []
-    prior_critiques: list = []
-    # Real cross-round skeptic memory (previously hardcoded to [] every call,
-    # so the skeptic re-attacked every alternative cold with no memory of
-    # what it already raised or what the mediator already claimed to fix).
-    resolved_attacks_history: list = []  # [{"attack","alternative","claimed_resolution"}, ...]
-    prior_round_attacks: list = []       # verbatim attacks list from the immediately preceding round
-
-    num_rounds = min(max(1, max_options), 5)
-
-    for round_num in range(1, num_rounds + 1):
+    philosophies = _infer_corridor_philosophies(
+        vision_desc, query, xsec_context, identified_issues, typology,
+        intervention_recs_txt=intervention_recs_txt,
+        persona_evaluations_current=persona_evaluations_current,
+        community_context=community_context,
+    )
+    
+    draft_alternatives = []
+    for idx, target_philosophy in enumerate(philosophies):
+        round_num = idx + 1
         concept, meta = _generate_concept_via_gemini(
-            round_num, vision_desc, query, xsec_context, identified_issues,
-            row_ft, oneway, prior_names, prior_tradeoffs, prior_critiques,
+            vision_desc, query, xsec_context, identified_issues,
+            row_ft, oneway, target_philosophy,
             cross_section_image_b64=_img_b64,
             cross_section_image_mime_type=_img_mime,
             typology=typology,
-            specialist_recs_txt=specialist_recs_txt,
-            personas=personas,
+            intervention_recs_txt=intervention_recs_txt,
+            round_num=round_num,
         )
 
+        if concept is None:
+            # RETRY-ONCE (design decision: a transient Gemini failure
+            # shouldn't silently shrink the alternative pool without at
+            # least one more attempt).
+            print(f"  [GeminiLoop] ⚠ Round {round_num}: Gemini failed for "
+                  f"{target_philosophy.get('name')} ({meta}) — retrying once.")
+            log_lines.append(
+                f"Round {round_num}: Gemini concept generation failed for "
+                f"{target_philosophy.get('name')} ({meta}) — retrying."
+            )
+            concept, meta = _generate_concept_via_gemini(
+                vision_desc, query, xsec_context, identified_issues,
+                row_ft, oneway, target_philosophy,
+                cross_section_image_b64=_img_b64,
+                cross_section_image_mime_type=_img_mime,
+                typology=typology,
+                intervention_recs_txt=intervention_recs_txt,
+                round_num=round_num,
+            )
         if concept is not None:
             produced_by = f"gemini:{meta}"
             iv = _concept_to_intervention(concept, round_num)
@@ -474,38 +569,38 @@ def run_gemini_design_alternatives_loop(
                 concept.get("rationale", ""),
                 concept.get("tradeoffs", ""),
                 next_ivs,
-                resolves_from=(alternatives[-1].get("name") if alternatives else None),
+                resolves_from=(draft_alternatives[-1].get("name") if draft_alternatives else None),
                 description=concept.get("description", ""),
                 design_specs=concept.get("design_specs", ""),
                 rationale=concept.get("rationale", ""),
                 oneway=oneway,
             )
-            # Route Gemini's numeric cross_section directly onto `built`, overwriting
-            # whatever _alternative_from_interventions set from the (always-empty, for
-            # Gemini-sourced interventions) cross_section_changes path. Previously the
-            # numeric widths only reached `built["interventions"][0]["before_after_widths"]`
-            # via _concept_to_intervention and were never promoted to top-level
-            # `cross_section` until the post-loop _repair_alternative_geometry pass —
-            # meaning run_expert_critique (called a few lines below, every round) always
-            # saw an empty cross_section for every Gemini-generated alternative. This
-            # closes that gap: the skeptic now sees real proposed geometry mid-loop.
+            # Route Gemini's numeric cross_section directly onto `built`
             built["cross_section"] = concept.get("cross_section") or []
+            # concerns2.md Issue #3: preserve core_tradeoff_oneliner from
+            # Gemini concept so formatter.py can render it in the report.
+            built["core_tradeoff_oneliner"] = concept.get("core_tradeoff_oneliner", "")
+            built["_produced_by"] = produced_by
+            built["design_philosophy"] = target_philosophy
+            if oneway:
+                built["oneway"] = True
+                built["_oneway"] = True
+            draft_alternatives.append(built)
         else:
-            # Qwen fallback removed (this session, explicit decision): silently
-            # substituting a Qwen-generated alternative on Gemini failure wasted
-            # tokens on subsequent rounds and hid the failure from the user behind
-            # a lower-quality substitute. Fail loud instead — skip the round and
-            # surface a clear warning so the user sees Gemini failed rather than
-            # unknowingly getting a mixed-provenance alternative set.
-            log_lines.append(f"Round {round_num}: Gemini concept generation failed ({meta}) — round skipped, no fallback.")
-            print(f"  [GeminiLoop] ⚠ Round {round_num}: Gemini failed ({meta}) — skipping round (no Qwen fallback).")
-            continue
+            # MISSING_ALTERNATIVE tag: retry-once above also failed. This is
+            # parsed back out of log_lines by alternatives_nodes.py and
+            # surfaced in the report — a failed round must not disappear
+            # silently (no-silent-fallbacks principle).
+            log_lines.append(
+                f"MISSING_ALTERNATIVE: Round {round_num} "
+                f"({target_philosophy.get('name')}) failed after retry — {meta}"
+            )
+            print(f"  [GeminiLoop] ⚠ Round {round_num}: Gemini failed twice for "
+                  f"{target_philosophy.get('name')} — giving up on this round.")
 
-        built["_produced_by"] = produced_by
-        if oneway:
-            built["oneway"] = True
-            built["_oneway"] = True
-
+    alternatives = []
+    for built in draft_alternatives:
+        target_philosophy = built["design_philosophy"]
         persona_evals = {}
         if persona_eval_fn is not None:
             try:
@@ -514,55 +609,29 @@ def run_gemini_design_alternatives_loop(
             except Exception as _pe:
                 log_lines.append(f"Persona eval failed on {built.get('name')}: {_pe}")
 
-        if persona_evals:
-            persona_evals_history.append({
-                "round": idx,
-                "alternative": built.get("name"),
-                "evals": persona_evals,
-            })
-
         try:
             skeptic = run_expert_critique(
-                built, specialist_outputs, persona_evals=persona_evals,
-                persona_evals_history=persona_evals_history,
-                resolved_attacks_history=resolved_attacks_history,
-                prior_round_attacks=prior_round_attacks,
+                built, persona_evals=persona_evals,
+                target_philosophy=target_philosophy,
                 oneway=oneway, row_ft=row_ft,
             )
         except Exception as _se:
             log_lines.append(f"Skeptic critique failed on {built.get('name')}: {_se}")
-            skeptic = {"attacks": [], "satisfied": True, "unresolved_from_history": []}
+            skeptic = {"attacks": [], "satisfied": True}
         built["skeptic_attacks_on_this"] = skeptic.get("attacks") or []
-
-        # Convergence check: drop history entries the skeptic just verified
-        # actually held (i.e. NOT in unresolved_from_history) — no need to
-        # keep re-checking a fix that's confirmed good. Entries the skeptic
-        # re-raised (present in unresolved_from_history) stay in history so
-        # they keep getting checked until genuinely resolved.
-        _unresolved_now = {
-            u.lower().strip() for u in (skeptic.get("unresolved_from_history") or [])
-        }
-        resolved_attacks_history = [
-            entry for entry in resolved_attacks_history
-            if entry.get("attack", "").lower().strip() in _unresolved_now
-        ]
+        built["verified_claims"] = skeptic.get("verified_claims") or []
 
         try:
             mediator_result = run_mediator_critique(
-                built, skeptic, specialist_outputs, clarification_answers,
-                vision_desc, typology, xsec_context=xsec_context, oneway=oneway,
+                built, skeptic, clarification_answers,
+                vision_desc, typology, target_philosophy, xsec_context=xsec_context, oneway=oneway,
                 correction_memory=correction_memory,
             )
-
         except Exception as _me:
-            print(f"  [GeminiLoop] ⚠ Mediator critique failed on '{built.get('name')}' "
-                  f"(Round {round_num}) — continuing with empty critique: {_me}")
+            print(f"  [GeminiLoop] ⚠ Mediator critique failed on '{built.get('name')}': {_me}")
             log_lines.append(f"Mediator critique failed on {built.get('name')}: {_me}")
             mediator_result = {}
             
-        # run_mediator_critique never requests/produces next_alternative —
-        # there is nothing to discard here, unlike the old full run_mediator()
-        # call this replaced (see module docstring).
         _resolved_raw = mediator_result.get("attacks_resolved") or []
         _resolved_texts = [
             (r.get("resolution") or r.get("attack", "")) if isinstance(r, dict) else str(r)
@@ -570,39 +639,28 @@ def run_gemini_design_alternatives_loop(
         ]
         built["attacks_resolved"] = _resolved_texts
         built["accepted_tradeoffs"] = mediator_result.get("accepted_tradeoffs") or []
+        built["mediator_sources_cited"] = mediator_result.get("sources_cited") or []
 
-        # Feed this round's claimed fixes into history for the NEXT round's
-        # skeptic call to verify against.
-        for r in _resolved_raw:
-            if isinstance(r, dict) and r.get("attack"):
-                resolved_attacks_history.append({
-                    "attack": r["attack"],
-                    "alternative": built.get("name", ""),
-                    "claimed_resolution": r.get("resolution", ""),
-                })
-        # This round's final (merged/deduped) attack list becomes next
-        # round's "don't repeat these verbatim" list.
-        prior_round_attacks = built["skeptic_attacks_on_this"]
-
-        critique_summary = "; ".join((built["skeptic_attacks_on_this"][:3] + _resolved_texts[:2])) \
-            or "No major objections raised."
-        prior_critiques.append(critique_summary)
-        prior_tradeoffs.append(concept.get("core_tradeoff_oneliner", "") if concept else built.get("tradeoffs", ""))
-        prior_names.append(built.get("name", ""))
+        # Append mediator text suggestions to design_specs without mutating base geometry
+        suggestions = mediator_result.get("design_suggestions") or ""
+        if suggestions:
+            built["design_specs"] = built.get("design_specs", "") + f"\n[Mediator Refinements]\n{suggestions}"
+            built["mediator_critique_summary"] = suggestions
 
         alternatives.append(built)
-        log_lines.append(f"Round {round_num}: generated '{built.get('name')}' via {produced_by}.")
-        print(f"  [GeminiLoop] Round {round_num}: '{built.get('name')}' via {produced_by}")
+        log_lines.append(f"Generated '{built.get('name')}' via {built.get('_produced_by')}.")
+        print(f"  [GeminiLoop] Concept '{built.get('name')}': {len(built['skeptic_attacks_on_this'])} attacks, {len(_resolved_texts)} resolved.")
 
     if not alternatives:
         raise RuntimeError(
-            "Gemini design-alternatives loop produced zero alternatives across "
-            f"{num_rounds} round(s) — both Gemini and the Qwen fallback failed "
-            "every round. Inspect API keys/quota and mediator LLM connectivity."
+            "Gemini design-alternatives loop produced zero alternatives. "
+            "Inspect API keys/quota and mediator LLM connectivity."
         )
 
+    _design_space_out = dict(design_space or {})
+    _design_space_out["_generated_philosophies"] = philosophies
     return _finalize_alternatives(
-        alternatives, option_a, specialist_outputs, vision_desc, typology,
+        alternatives, option_a, vision_desc, typology,
         clarification_answers, xsec_context, row_ft, oneway,
-        persona_eval_fn, design_space or {}, log_lines,
+        persona_eval_fn, _design_space_out, log_lines,
     )

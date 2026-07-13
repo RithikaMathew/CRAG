@@ -207,88 +207,11 @@ def _build_interventions_detail_section(ranked):
     return out.strip()
 
 
-def _build_post_persona_section(interventions):
-    pd_ivs = [iv for iv in (interventions or []) if iv.get("persona_driven")]
-    if not pd_ivs:
-        return ""
-
-    lines = []
-    lines.append("_Generated after persona evaluation based on persona feedback — "
-                 "not scored._\n")
-
-    # ── Table B ──────────────────────────────────────────────────────────────
-    lines.append("#### Table B — Post-Persona Interventions\n")
-    lines.append("| # | Title | Track | Standard | Citation Status |")
-    lines.append("|---|---|---|---|---|")
-    for n, iv in enumerate(pd_ivs, 1):
-        title = (iv.get("title") or f"Intervention {n}").replace("|", "/")
-        track = (iv.get("track") or "?").capitalize()
-        standard = (iv.get("standard_cited") or "—").replace("|", "/")
-        status = (iv.get("citation_status") or "unverified").replace("_", " ")
-        lines.append(f"| {n} | {title} | {track} | {standard} | {status} |")
-    lines.append("")
-
-    # ── Full detail cards ─────────────────────────────────────────────────────
-    for n, iv in enumerate(pd_ivs, 1):
-        title       = iv.get("title") or f"Intervention {n}"
-        track       = (iv.get("track") or "?").capitalize()
-        standard    = iv.get("standard_cited", "") or "_No standard cited._"
-        citation_st = (iv.get("citation_status") or "unverified").replace("_", " ")
-        dim         = (iv.get("design_dimension") or "").strip()
-        desc        = (iv.get("description") or "").strip()
-        modal       = (iv.get("modal_priority") or "").strip()
-        resp_party  = (iv.get("responsible_party") or "").strip()
-        phasing     = (iv.get("phasing") or "").strip()
-        coordination = (iv.get("coordination_required") or "").strip()
-        vis_evidence = (iv.get("vision_evidence") or "").strip()
-        feasibility = (iv.get("feasibility_note") or "").strip()
-        design_spec = iv.get("design_spec") if isinstance(iv.get("design_spec"), dict) else {}
-
-        lines.append(f"#### B{n}. {title}")
-        lines.append("| Field | Value |")
-        lines.append("|---|---|")
-        lines.append(f"| **Track** | {track} |")
-        lines.append("| **Persona-driven** | Yes — generated from persona feedback (not scored) |")
-        lines.append(f"| **Standard / guide** | {standard} |")
-        lines.append(f"| **Citation status** | {citation_st} |")
-        if dim:
-            lines.append(f"| **Design dimension** | {dim} |")
-        if modal:
-            lines.append(f"| **Modal priority** | {modal} |")
-        if resp_party:
-            lines.append(f"| **Responsible party** | {resp_party} |")
-        if phasing:
-            lines.append(f"| **Phasing** | {phasing.replace('_', ' ').title()} |")
-        lines.append("")
-        if design_spec:
-            spec_bits = [f"{k}: {v}" for k, v in design_spec.items() if str(v).strip()]
-            if spec_bits:
-                lines.append(f"**Design spec:** {' • '.join(spec_bits)}")
-                lines.append("")
-        if desc:
-            lines.append(f"**Description:** {desc}")
-            lines.append("")
-        if vis_evidence:
-            lines.append(f"**Vision evidence:** {vis_evidence}")
-            lines.append("")
-        if coordination:
-            lines.append(f"**Coordination required:** {coordination}")
-            lines.append("")
-        if feasibility:
-            lines.append(f"> ⚠ **Feasibility note:** {feasibility}")
-            lines.append("")
-        lines.append("")
-
-    return "\n".join(lines).strip()
-
-
 def build_citation_evidence_by_intervention(ranked, context_chunks):
     lines = []
     i = 0
     for r in ranked:
         iv = r["intervention"]
-        if iv.get("persona_driven"):
-            continue
         i += 1
         title = iv.get("title", f"Intervention {i}")
         status = iv.get("citation_status", "unverified")

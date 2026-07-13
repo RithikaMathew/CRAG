@@ -86,6 +86,17 @@ def _clean_md(text: str) -> str:
         bold_parts.append(m.group(1))
         return BOLD_PH
 
+    # Bold a leading "Label:" prefix at the start of a line (e.g.
+    # "Tradeoffs: ...", "Emphasis: ..."). Anchored to string start so it
+    # only catches structural labels, not every colon in a paragraph.
+    # Requires a capitalized first letter (excludes "3:00" style times)
+    # and whitespace/end-of-string after the colon (excludes URLs like
+    # "http://").
+    _leading_label_m = re.match(r"^([A-Z][A-Za-z0-9 /&'\-]{0,40}:)(\s|$)", text)
+    if _leading_label_m:
+        bold_parts.append(_leading_label_m.group(1))
+        text = BOLD_PH + text[_leading_label_m.end(1):]
+
     text = re.sub(r"\*\*(.+?)\*\*", _stash_bold, text, flags=re.DOTALL)
 
     safe = _safe(text)

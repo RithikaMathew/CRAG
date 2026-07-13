@@ -11,8 +11,6 @@ from .state import (
 from .persona_validation import _validate_persona_evals
 from dual_agents import (
     run_design_alternatives_loop,
-    specialist_outputs_to_persona_evaluations,
-    AGENT_TO_PERSONA,
 )
 from dual_agents.gemini_loop import run_gemini_design_alternatives_loop
 from dual_osm import get_state_dot
@@ -212,11 +210,17 @@ def _persona_geometry_note(persona_name: str, cross_section: list) -> str:
 
 def node_design_alternatives(state: PipelineState) -> PipelineState:
     print("\n[NODE] design_alternatives")
-    specialist_outputs = state.get("specialist_outputs") or []
     clar_answers = {}
+    _CLAR_TAG = "[CLARIFICATION_ANSWER] "
     for entry in state.get("clarification_log") or []:
-        if ":" in entry:
-            k, v = entry.split(":", 1)
+        if not entry.startswith(_CLAR_TAG):
+            # Untagged entries are narrative log lines (e.g. from the design
+            # alternatives loop), not genuine clarification Q&A -- parsing them
+            # by colon-split produces garbage keys/values. Skip.
+            continue
+        _body = entry[len(_CLAR_TAG):]
+        if ":" in _body:
+            k, v = _body.split(":", 1)
             clar_answers[k.strip()] = v.strip()
 
     # Use confirmed_state snapshot (concerns.md fix)
@@ -274,182 +278,25 @@ def node_design_alternatives(state: PipelineState) -> PipelineState:
     _query       = state.get("query", "")
     _vision_desc = confirmed_vision
 
-    if specialist_outputs:
-        def persona_eval_fn(alternative: dict) -> dict:
-            base = specialist_outputs_to_persona_evaluations(specialist_outputs)
-            alt_text = _alt_intervention_text(alternative)
-            filtered = {}
-            for pname, pdata in base.items():
-                pdata = dict(pdata)
-                orig_objections = []
-                for so in specialist_outputs:
-                    if AGENT_TO_PERSONA.get(so.get("agent_id", "")) == pname:
-                        orig_objections = so.get("objections") or []
-                        orig_edits = so.get("edits") or []
-                        break
-                else:
-                    orig_edits = []
+    # Always call the real LLM-backed persona evaluation (specialist imitation
+    # path deleted per fix.md).
+    state["persona_eval_source"] = "loop_holistic_thoughts"
+    def persona_eval_fn(alternative: dict) -> dict:
+        # emit_persona_thoughts=True: the same LLM call that produces the
+        # narrative text now also returns a max-5-sentence "persona_thoughts"
+        # synthesis, rather than the old per-metric H/M/L labels (removed —
+        # track scoring never consumed them). See evaluator.py's
+        # evaluate_persona_holistic for the prompt-level change.
+        alt_ivs = alternative.get("interventions") or []
+        return run_parallel_persona_evaluation(
+            alt_ivs, _all_chunks,
+            query=_query,
+            vision_desc=_vision_desc,
+            emit_persona_thoughts=True,
+            cross_section=alternative.get("cross_section"),
+        )
 
-                remaining_objections = [
-                    o for o in orig_objections if not _item_addressed(o, alt_text)
-                ]
-                remaining_edits = [
-                    e for e in orig_edits if not _item_addressed(e, alt_text)
-                ]
-
-                pdata["objections"] = remaining_objections
-                pdata["edits"] = remaining_edits
-
-                if remaining_objections:
-                    pdata["key_concern"] = remaining_objections[0]
-                elif orig_objections:
-                    pdata["key_concern"] = orig_objections[0]
-                else:
-                    pdata["key_concern"] = "Not assessed."
-
-                if remaining_edits:
-                    pdata["recommendation"] = remaining_edits[0]
-                elif orig_edits:
-                    pdata["recommendation"] = orig_edits[0]
-                else:
-                    pdata["recommendation"] = "Not assessed."
-
-                if not pdata.get("current_safety"):
-                    if orig_objections:
-                        _top = _clean_fragment(orig_objections[0])
-                        if _top == _FRAGMENT_FALLBACK:
-                            pdata["current_safety"] = "No specific safety concerns documented for the current design."
-                        elif not _top.lower().startswith("i "):
-                            pdata["current_safety"] = f"I have concerns about {_top[0].lower()}{_top[1:]}"
-                        else:
-                            pdata["current_safety"] = _top
-                    else:
-                        pdata["current_safety"] = "No specific safety concerns documented for the current design."
-                if not pdata.get("current_comfort"):
-                    if orig_edits:
-                        pdata["current_comfort"] = _first_person_wrap(
-                            "The current design makes it uncomfortable because",
-                            orig_edits[0],
-                        )
-                    else:
-                        pdata["current_comfort"] = "No specific comfort issues documented for the current design."
-                if not pdata.get("current_willingness"):
-                    _signals = orig_objections[2:4] + orig_edits[2:4]
-                    if _signals:
-                        pdata["current_willingness"] = _first_person_wrap(
-                            "My willingness to use this road is limited because",
-                            _signals[0],
-                        )
-                    else:
-                        pdata["current_willingness"] = "Willingness not explicitly captured from specialist assessment."
-
-                # Build proposed_* fields with geometry-specific grounding so
-                # reactions vary by what the alternative actually contains.
-                _alt_xs = alternative.get("cross_section") or []
-                _geo_note = _persona_geometry_note(pname, _alt_xs)
-
-                _safety_source = (remaining_objections[0] if remaining_objections
-                                  else orig_objections[0] if orig_objections else None)
-                _safety_resolved = bool(orig_objections and not remaining_objections)
-                if _safety_source:
-                    _top = _clean_fragment(_safety_source)
-                    if _top == _FRAGMENT_FALLBACK:
-                        pdata["proposed_safety"] = "Not assessed."
-                    elif _geo_note and not _top.lower().startswith("i "):
-                        pdata["proposed_safety"] = (
-                            f"With {_geo_note}, the safety concern about "
-                            f"{_top[0].lower()}{_top[1:]} is now addressed."
-                            if _safety_resolved else
-                            f"With {_geo_note}, I'm still concerned about "
-                            f"{_top[0].lower()}{_top[1:]}"
-                        )
-                    elif not _top.lower().startswith("i "):
-                        pdata["proposed_safety"] = (
-                            f"The proposed changes address my concern about "
-                            f"{_top[0].lower()}{_top[1:]}."
-                            if _safety_resolved else
-                            f"Even with proposed changes, I'm still concerned about "
-                            f"{_top[0].lower()}{_top[1:]}"
-                        )
-                    else:
-                        pdata["proposed_safety"] = _top
-                else:
-                    pdata["proposed_safety"] = "Not assessed."
-
-                _comfort_source = (remaining_edits[0] if remaining_edits
-                                   else orig_edits[0] if orig_edits else None)
-                if _comfort_source:
-                    _frame = f"With {_geo_note}," if _geo_note else "After the proposed changes,"
-                    pdata["proposed_comfort"] = _first_person_wrap(_frame, _comfort_source)
-                else:
-                    pdata["proposed_comfort"] = "Not assessed."
-
-                # NOTE: previously guarded by `if not pdata.get("proposed_willingness"):`.
-                # `base` (specialist_outputs_to_persona_evaluations) already sets a
-                # static, alt-independent proposed_willingness for every persona, so
-                # that guard was always False by the time this ran and the block below
-                # never executed — proposed_willingness stayed frozen across all 5 loop
-                # alternatives while proposed_safety/proposed_comfort (unconditional,
-                # above) correctly varied. This is the exact field _willingness_tier()
-                # scores off of, so it was the real source of zero-variance tiering.
-                # Fixed: compute unconditionally, same pattern as proposed_safety/comfort.
-                _will_pool = (
-                    (remaining_objections[2:4] + remaining_edits[2:4])
-                    or (orig_objections[2:4] + orig_edits[2:4])
-                )
-                if _will_pool:
-                    _top = _clean_fragment(_will_pool[0])
-                    if _top == _FRAGMENT_FALLBACK:
-                        pdata["proposed_willingness"] = "Not assessed."
-                    elif _geo_note and not _top.lower().startswith("i "):
-                        pdata["proposed_willingness"] = (
-                            f"With {_geo_note} I'd use this road more, "
-                            f"though {_top[0].lower()}{_top[1:]}"
-                        )
-                    elif not _top.lower().startswith("i "):
-                        pdata["proposed_willingness"] = (
-                            f"I would use this road more, though {_top[0].lower()}{_top[1:]}"
-                        )
-                    else:
-                        pdata["proposed_willingness"] = _top
-                else:
-                    pdata["proposed_willingness"] = "Not assessed."
-
-                # H/M/L removed per explicit decision (track scoring never read it —
-                # recommendation_tracks.py re-derives its own tier from narrative text
-                # via _willingness_tier() regardless). Branch 1 (this one) has NO LLM
-                # call, so evaluator.py's richer persona_thoughts synthesis isn't
-                # available here either — this stays pure string templating, just
-                # composed from the same proposed_* text already built above instead
-                # of collapsing it into a letter grade.
-                _thoughts_parts = [
-                    p for p in (pdata.get("proposed_safety"), pdata.get("proposed_comfort"),
-                                pdata.get("proposed_willingness"))
-                    if p and p != "Not assessed."
-                ]
-                pdata["persona_thoughts"] = " ".join(_thoughts_parts[:5]) or "Not assessed."
-
-                filtered[pname] = pdata
-
-            return _validate_persona_evals(filtered, vision_desc=_vision_desc)
-
-    else:
-        def persona_eval_fn(alternative: dict) -> dict:
-            # emit_persona_thoughts=True: the same LLM call that produces the
-            # narrative text now also returns a max-5-sentence "persona_thoughts"
-            # synthesis, rather than the old per-metric H/M/L labels (removed —
-            # track scoring never consumed them). See evaluator.py's
-            # evaluate_persona_holistic for the prompt-level change.
-            alt_ivs = alternative.get("interventions") or []
-            return run_parallel_persona_evaluation(
-                alt_ivs, _all_chunks,
-                query=_query,
-                vision_desc=_vision_desc,
-                emit_persona_thoughts=True,
-                cross_section=alternative.get("cross_section"),
-            )
-
-    _max_options = int(os.environ.get("MAX_ALTERNATIVES", "20"))
+    _max_options = int(os.environ.get("MAX_ALTERNATIVES", "5"))
     # state.py confirmed: no `confirmed_cross_section_image` field exists (the
     # master-doc name was aspirational). The only image fields are
     # `image_path` and `image_inputs` — the original uploaded street photo(s).
@@ -459,7 +306,6 @@ def node_design_alternatives(state: PipelineState) -> PipelineState:
     try:
         alternatives, rec_idx, alt_log, design_space = run_gemini_design_alternatives_loop(
             state.get("interventions") or [],
-            specialist_outputs,
             vision_desc=_vision_desc,
             typology=state.get("typology", ""),
             query=_query,
@@ -473,7 +319,7 @@ def node_design_alternatives(state: PipelineState) -> PipelineState:
             design_space=state.get("design_space"),
             correction_memory=state.get("hitl_correction_memory") or [],
             hitl_lane_count=state.get("hitl_corrected_lane_count"),
-            identified_issues=state.get("identified_issues") or [],
+            identified_issues=state.get("architect_obs") or [],
             image_path=state.get("image_path"),
             image_inputs=state.get("image_inputs") or [],
             personas=state.get("active_personas"),
@@ -486,7 +332,6 @@ def node_design_alternatives(state: PipelineState) -> PipelineState:
               f"({_ge}) — falling back to the legacy Qwen-only loop.")
         alternatives, rec_idx, alt_log, design_space = run_design_alternatives_loop(
             state.get("interventions") or [],
-            specialist_outputs,
             vision_desc=_vision_desc,
             typology=state.get("typology", ""),
             query=_query,
@@ -500,6 +345,7 @@ def node_design_alternatives(state: PipelineState) -> PipelineState:
             design_space=state.get("design_space"),
             correction_memory=state.get("hitl_correction_memory") or [],
             hitl_lane_count=state.get("hitl_corrected_lane_count"),
+            identified_issues=state.get("architect_obs") or [],
         )
 
     _repair_alternative_geometry(alternatives, cross_section.get("confirmed_row_ft"))
@@ -662,6 +508,15 @@ def node_design_alternatives(state: PipelineState) -> PipelineState:
     clar_log.extend(alt_log)
     if clar_log_rerank_note:
         clar_log.append(clar_log_rerank_note)
+    # Surface any rounds that failed generation even after retry — extracted
+    # from the tagged log lines gemini_loop.py writes on permanent failure.
+    # Accumulates across multiple node_design_alternatives passes (retries/
+    # redos) rather than overwriting, so a note from an earlier pass isn't
+    # lost if a later pass succeeds on a different round.
+    _missing_alts = list(state.get("missing_alternatives") or [])
+    for _line in alt_log:
+        if _line.startswith("MISSING_ALTERNATIVE:") and _line not in _missing_alts:
+            _missing_alts.append(_line)
 
     # NOTE — ROW validate-and-flag + Stage-10 cross-section render used to run
     # here, against _tier_indices computed from loop.py's geometry-distance
@@ -691,4 +546,5 @@ def node_design_alternatives(state: PipelineState) -> PipelineState:
         "recommended_alternative_index": rec_idx,
         "recommended_tier_indices": _tier_indices,
         "clarification_log": clar_log,
+        "missing_alternatives": _missing_alts,
     }

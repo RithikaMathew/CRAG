@@ -54,7 +54,8 @@ def run_design_space_exploration(
     query: str = "",
     cross_section: dict = None,
     osm_context: str = "",
-    specialist_outputs: list = None,
+    identified_issues: list = None,
+    interventions: list = None,
     row_ft: float = None,
     oneway: bool = False,
     num_concepts: int = 5,
@@ -71,13 +72,20 @@ def run_design_space_exploration(
     _xsec_block = "\n".join(_xsec_lines) if _xsec_lines else "(not confirmed)"
 
     _spec_lines = []
-    for so in specialist_outputs or []:
-        if so.get("relevance") == "not_applicable":
-            continue
-        aid = so.get("agent_id", "?")
-        objs = (so.get("objections") or [])[:2]
-        if objs:
-            _spec_lines.append(f"  [{aid}] concerns: {'; '.join(objs)}")
+    for issue in (identified_issues or [])[:6]:
+        if isinstance(issue, dict):
+            title = issue.get("title") or issue.get("gap") or "?"
+            body = (issue.get("body") or issue.get("evidence") or "")[:120]
+            _spec_lines.append(f"  [issue] {title}: {body}" if body else f"  [issue] {title}")
+        elif issue:
+            _spec_lines.append(f"  [issue] {str(issue)[:140]}")
+    if not _spec_lines:
+        for iv in (interventions or [])[:6]:
+            if not isinstance(iv, dict):
+                continue
+            title = iv.get("title") or "?"
+            dim = iv.get("design_dimension") or ""
+            _spec_lines.append(f"  [intervention] {title}" + (f" ({dim})" if dim else ""))
     _spec_block = "\n".join(_spec_lines) if _spec_lines else "(none)"
 
     _axis_keys = [k for k, _ in DESIGN_OBJECTIVE_AXES]
@@ -104,7 +112,7 @@ def run_design_space_exploration(
         f"CONFIRMED CROSS-SECTION:\n{_xsec_block}\n\n"
         f"OSM CONTEXT:\n{(osm_context or '')}\n\n"
         f"VISION (full — do not assume truncation):\n{vision_desc or '(none)'}\n\n"
-        f"SPECIALIST CONCERNS:\n{_spec_block}\n\n"
+        f"IDENTIFIED ISSUES / INTERVENTIONS:\n{_spec_block}\n\n"
         f"OBJECTIVE AXES (use exactly these keys in priorities):\n{_axes_prompt_block()}\n\n"
         f"{_programmatic_line}"
         f"Generate exactly {num_concepts} concepts. Each concept MUST:\n"

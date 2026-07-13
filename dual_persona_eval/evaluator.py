@@ -4,7 +4,8 @@ import re
 
 from dual_core import llm, log_token_usage
 from dual_retrieval import _extract_json_payload, _llm_text
-from dual_personas import PERSONAS, _scrub_vision, _validate_interventions
+from dual_personas.definition import PERSONAS
+from dual_personas.validation import _scrub_vision, _validate_interventions
 from persona_relevance import is_persona_relevant
 from prompt_logger import _log_prompt
 
@@ -15,40 +16,6 @@ from .helpers import (
     _validate_persona_fields,
     _field_leaks_interventions,
 )
-
-_PERSONA_VISION_KEYWORDS = {
-    "cyclist":          ("bike", "cycl", "bicycle", "door", "shoulder", "shared lane"),
-    "child_pedestrian": ("sidewalk", "crosswalk", "crossing", "curb", "school", "pedestrian"),
-    "pedestrian":       ("sidewalk", "crosswalk", "crossing", "curb ramp", "pedestrian"),
-    "wheelchair_user":  ("curb ramp", "tactile", "accessible", "ada", "obstruct", "width"),
-    "elderly_pedestrian": ("crossing", "signal", "curb", "rest", "sidewalk"),
-    "transit_rider":    ("bus", "transit", "stop", "shelter"),
-    "freight_driver":   ("lane", "parking", "loading", "truck", "turning", "freight"),
-    "driver":           ("lane", "speed", "parking", "turning", "signal"),
-    "delivery_driver":  ("parking", "loading", "curb", "lane"),
-}
-
-
-def _persona_relevant_vision_sentence(vision_desc: str, persona_name: str) -> str:
-    """Pick a vision sentence relevant to THIS persona so fallback filler is not
-    identical across personas (each persona keys off different visible conditions)."""
-    if not vision_desc:
-        return ""
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", vision_desc.strip())
-                 if len(s.split()) >= 6]
-    if not sentences:
-        return vision_desc
-    keys = _PERSONA_VISION_KEYWORDS.get((persona_name or "").lower(), ())
-    if keys:
-        for s in sentences:
-            s_low = s.lower()
-            if any(k in s_low for k in keys):
-                return s
-    # Deterministic per-persona offset so two personas without a keyword hit still
-    # land on different sentences rather than all using sentence[0].
-    idx = (sum(ord(c) for c in (persona_name or "x")) % len(sentences))
-    return sentences[idx]
-
 
 _CONFLICT_PAIRS = [
     ({"remove parking", "eliminate parking", "no parking", "convert parking"},
@@ -63,7 +30,7 @@ _CONFLICT_PAIRS = [
 
 def evaluate_persona_holistic(persona_name, persona_info, interventions, context_text, vision_desc="", query="",
                                no_interventions=False, emit_persona_thoughts=False, seed_eval=None,
-                               cross_section=None):
+                               cross_section=None, community_context=None, typology=""):
     # ASSUMPTION (flagged for review): `no_interventions=True` is the Pass A code
     # path — current-conditions-only eval per the architecture doc's Phase 3.
     # Rather than calling this with interventions=[] and letting the existing
@@ -295,6 +262,38 @@ def evaluate_persona_holistic(persona_name, persona_info, interventions, context
                 f"reaction to a 4 ft lane.\n"
             )
 
+    _typology_block = ""
+    if typology and typology.strip() and typology.strip().upper() != "UNDETERMINED":
+        _typology_block = f"CORRIDOR TYPOLOGY: {typology.strip()}\n\n"
+
+    _community_block = ""
+    if community_context and isinstance(community_context, dict):
+        _ki = (community_context.get("known_issues") or "").strip()
+        _nlu = (community_context.get("nearby_land_uses") or "").strip()
+        if _ki or _nlu:
+            _community_block = (
+                "COMMUNITY / CRASH DATA CONTEXT (ground your concerns in this real-world "
+                "evidence where it touches your persona's experience — do not just restate "
+                "it, react to it as your character would):\n"
+            )
+            if _ki:
+                _community_block += f"  Known issues: {_ki}\n"
+            if _nlu:
+                _community_block += f"  Nearby land uses: {_nlu}\n"
+            _community_block += "\n"
+
+    _correction_precedence = ""
+    if "[HITL CORRECTION" in (vision_desc or "") or "[USER CORRECTION]" in (vision_desc or ""):
+        _correction_precedence = (
+            "CORRECTION PRECEDENCE: the CURRENT STREET description below may contain an "
+            "original automated observation followed by a human correction wrapped in "
+            "[HITL CORRECTION — AUTHORITATIVE] / [USER CORRECTION] markers. Where the human "
+            "correction conflicts with the automated observation (e.g. facility type, "
+            "directionality, lane count), the human correction is ALWAYS right and the "
+            "automated observation is WRONG — do not describe the street using the "
+            "superseded detail, even if it reads as more detailed or specific.\n\n"
+        )
+
     prompt = (
         f"Stay in character. Speak in the first person as a {persona_name}.\n\n"
         f"YOUR PERSONA:\n{persona_info['profile']}\n"
@@ -303,6 +302,9 @@ def evaluate_persona_holistic(persona_name, persona_info, interventions, context
         f"BLIND SPOT (acknowledge this honestly in your response): {persona_info.get('blind_spot', 'none')}\n"
         f"STANDARDS YOU CARE ABOUT: {', '.join(persona_info.get('standards', []))}\n\n"
         f"USER QUERY: {query or '(empty)'}\n\n"
+        f"{_typology_block}"
+        f"{_correction_precedence}"
+        f"{_community_block}"
         f"CURRENT STREET (existing conditions — use only for current_* fields):\n"
         f"{current_description}\n\n"
         f"{_design_block}"
@@ -533,23 +535,14 @@ def evaluate_persona_holistic(persona_name, persona_info, interventions, context
         v = parsed.get(f)
         if isinstance(v, str) and v.strip():
             result[f] = v.strip()
-        elif f.startswith("current_") and vision_desc and vision_desc.strip():
+        elif f.startswith("current_"):
             _criterion = f.replace("current_", "")
-            # Persona-relevant sentence (not always sentence[0]) so fallback filler
-            # differs between personas instead of producing near-identical rows.
-            _vd_phrase = _persona_relevant_vision_sentence(vision_desc, persona_name)
-            if not _vd_phrase:
-                _vd_phrase = vision_desc
-            _criterion_stub = {
-                "safety": "feel safe navigating this street",
-                "comfort": "be comfortable using this street",
-                "willingness": "choose to use this street",
-            }.get(_criterion, f"experience this street's {_criterion}")
             _persona_label = (persona_name or "road user").replace("_", " ").lower()
             result[f] = (
-                f"As a {_persona_label}, right now I don't {_criterion_stub} — "
-                f"the visible conditions ({_vd_phrase.rstrip('.').lower()}) "
-                f"raise concerns I'd need more information to fully assess."
+                f"Human review required: the model did not return a usable answer for "
+                f"how a {_persona_label} experiences this street's {_criterion} today, "
+                f"even after retry. Do not treat this field as a real assessment — "
+                f"confirm or correct it via HITL."
             )
         else:
             result[f] = "Not assessed."
@@ -591,7 +584,8 @@ def evaluate_persona_holistic(persona_name, persona_info, interventions, context
 def run_parallel_persona_evaluation(interventions, context_chunks, query="", vision_desc="",
                                     active_personas_filter=None, osm_context="",
                                     no_interventions=False, emit_persona_thoughts=False,
-                                    seed_evals=None, cross_section=None):
+                                    seed_evals=None, cross_section=None, community_context=None,
+                                    typology=""):
     # ASSUMPTION (flagged for review): no_interventions/emit_persona_thoughts/
     # seed_evals are optional params, all defaulting to current behavior
     # (False/None) so every EXISTING call site is unaffected unless it opts
@@ -630,6 +624,7 @@ def run_parallel_persona_evaluation(interventions, context_chunks, query="", vis
             executor.submit(
                 evaluate_persona_holistic, pname, pinfo, interventions, ctx, vision_desc, query,
                 no_interventions, emit_persona_thoughts, (seed_evals or {}).get(pname), cross_section,
+                community_context, typology,
             ): pname
             for pname, pinfo in active_personas.items()
         }
@@ -825,6 +820,7 @@ def mediate_persona_conflicts(conflicts, interventions, vision_desc="", context_
 def run_persona_evaluation_with_negotiation(
     interventions, context_chunks, query="", vision_desc="",
     active_personas_filter=None, osm_context="", no_interventions=False,
+    cross_section=None, community_context=None, typology="",
 ):
     # ASSUMPTION (flagged for review): when no_interventions=True (Pass A, doc
     # Phase 3), conflict detection + mediation are skipped entirely rather than
@@ -834,7 +830,8 @@ def run_persona_evaluation_with_negotiation(
     persona_evaluations = run_parallel_persona_evaluation(
         interventions, context_chunks, query=query, vision_desc=vision_desc,
         active_personas_filter=active_personas_filter, osm_context=osm_context,
-        no_interventions=no_interventions,
+        no_interventions=no_interventions, cross_section=cross_section,
+        community_context=community_context, typology=typology,
     )
     if no_interventions:
         return persona_evaluations, [], []

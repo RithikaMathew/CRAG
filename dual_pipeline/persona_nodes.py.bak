@@ -8,7 +8,6 @@ from dual_directionality import resolve_oneway
 from cross_section_render import render_shortlisted_alternatives
 from .persona_validation import _validate_persona_evals
 from .alternatives_nodes import node_design_alternatives
-from dual_agents import specialist_outputs_to_persona_evaluations
 from dual_persona_eval import (
     run_persona_evaluation_with_negotiation,
     _annotate_intervention_personas,
@@ -139,6 +138,9 @@ def node_persona_evaluation_current(state: PipelineState) -> PipelineState:
                 active_personas_filter=state.get("active_personas"),
                 osm_context=state.get("osm_context", ""),
                 no_interventions=True,
+                cross_section=get_confirmed_cross_section(state),
+                community_context=state.get("community_context") or {},
+                typology=state.get("typology", ""),
             )
             
             n_total = len(persona_evals_current)
@@ -208,7 +210,6 @@ def node_persona_evaluation(state: PipelineState) -> PipelineState:
           f"node writes aggregate state, loop writes per-alternative.")
     original_interventions = list(state["interventions"])
 
-    specialist_outputs = state.get("specialist_outputs") or []
 
     design_alternatives = state.get("design_alternatives") or []
     rec_idx = state.get("recommended_alternative_index") or 0
@@ -225,22 +226,14 @@ def node_persona_evaluation(state: PipelineState) -> PipelineState:
     try:
         if _loop_evals:
             persona_evals = _loop_evals
-            print(f"  [PersonaEval] loop_evals keys before validation: {list(persona_evals.keys())}")
+            state["persona_eval_source"] = "design_loop_holistic"
+            print(f"  [persona_eval_source=design_loop_holistic] loop_evals keys before validation: {list(persona_evals.keys())}")
             conflicts, resolutions = [], []
             print(f"  Collected {len(persona_evals)} persona evaluation(s) from design alternatives loop.")
-        elif specialist_outputs:
-            persona_evals = specialist_outputs_to_persona_evaluations(specialist_outputs)
-            conflicts, resolutions = [], []
-            print(f"  Using {len(persona_evals)} specialist agent evaluation(s).")
         else:
-            persona_evals, conflicts, resolutions = run_persona_evaluation_with_negotiation(
-                original_interventions,
-                state["all_chunks"],
-                query=state["query"],
-                vision_desc=confirmed_vision,
-                active_personas_filter=state.get("active_personas"),
-                osm_context=state.get("osm_context", ""),
-            )
+            # If _loop_evals is missing, it means alternatives failed to generate properly.
+            # We no longer attempt a redundant LLM evaluation on original interventions.
+            raise RuntimeError("No loop evaluations found on the recommended alternative.")
     except Exception as exc:
         print(f"  [PersonaEval] ⚠ Persona generation failed ({exc}) — using fallback review note.")
         active = state.get("active_personas") or ["Road_User"]
@@ -430,13 +423,11 @@ def node_synthesize_report(state: PipelineState) -> PipelineState:
         alternatives=state.get("design_alternatives") or [],
         persona_evaluations=state.get("persona_evaluations") or {},
         persona_evaluations_by_tier=state.get("persona_evaluations_by_tier") or {},
-        # architect_initial_recommendation is always "" now — node_architect no
-        # longer calls roadway_engineer_initial_recommendation() (doc Phase 10,
+        # architect_initial_recommendation param removed entirely (doc Phase 10,
         # explicit decision to remove the LLM call rather than keep computing
-        # it). _build_pseudo_initial_alt in recommendation_tracks.py still runs
-        # when interventions is non-empty, just without real description text —
-        # see that function's docstring for the tradeoff this accepts.
-        architect_initial_recommendation="",
+        # it). _build_pseudo_initial_alt in recommendation_tracks.py was also
+        # removed as dead code — it always returned None since this value was
+        # "" on every call path.
         interventions=state.get("interventions") or [],
         recommended_alternative_index=state.get("recommended_alternative_index", 0),
         architect_obs=state.get("architect_obs") or [],
@@ -497,7 +488,7 @@ def node_synthesize_report(state: PipelineState) -> PipelineState:
                 _design_alternatives, _tier_indices_final,
                 _confirmed_cs_for_row,
                 user_query=state.get("query", ""),
-                road_classification=state.get("road_classification", ""),
+                road_classification=_confirmed_osm.get("road_classification", "") or "",
                 direction="ONE_WAY" if _oneway else "TWO_WAY",
             )
         except Exception as _re:
@@ -528,7 +519,6 @@ def node_synthesize_report(state: PipelineState) -> PipelineState:
         osm_context=state.get("osm_context", ""),
         design_alternatives=_design_alternatives,
         recommended_alternative_index=_rec_idx,
-        specialist_outputs=state.get("specialist_outputs") or [],
         cross_section=state.get("cross_section"),
         design_space=state.get("design_space") or {},
     )
@@ -537,12 +527,6 @@ def node_synthesize_report(state: PipelineState) -> PipelineState:
     if _tracks_md and _tracks_md not in report_text:
         report_text = report_text.rstrip() + "\n\n---\n\n" + _tracks_md
 
-    from dual_report import _split_consensus_segments as _split_segs
-    _segs = _split_segs(state.get("architect_consensus", "") or "")
-    # architect_initial_recommendation removed from state (field deleted). The
-    # consensus-derived fallback is now the only source; save_report still
-    # receives a string via its architect_initial_recommendation param.
-    _initial_rec = _segs.get("recommendation", "")
 
     _image_inputs = state.get("image_inputs") or []
     _all_report_image_paths = [
@@ -565,8 +549,6 @@ def node_synthesize_report(state: PipelineState) -> PipelineState:
         osm_context=state.get("osm_context", ""),
         design_alternatives=_design_alternatives,
         recommended_alternative_index=_rec_idx,
-        specialist_outputs=state.get("specialist_outputs") or [],
-        architect_initial_recommendation=_initial_rec,
         hitl_cross_section=state.get("cross_section") or None,
         design_space=state.get("design_space") or {},
         # NEW — completes the Pass A/B wiring from state into the report

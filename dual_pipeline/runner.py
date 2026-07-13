@@ -18,7 +18,7 @@ from .query_nodes import (
     node_crag_retrieval,
     verify_intervention_citations,
 )
-from .agent_nodes import node_ideation, node_specialist_agents
+from .agent_nodes import node_ideation
 from .alternatives_nodes import node_design_alternatives
 from .persona_nodes import (
     node_persona_hitl,
@@ -84,7 +84,6 @@ _builder.add_node("identified_issues",     node_identified_issues)
 _builder.add_node("identified_issues_hitl",  node_identified_issues_hitl)
 _builder.add_node("persona_evaluation_current", node_persona_evaluation_current)
 _builder.add_node("hitl_review",           node_hitl_review)
-_builder.add_node("specialist_agents",     node_specialist_agents)
 _builder.add_node("design_alternatives",   node_design_alternatives)
 _builder.add_node("persona_hitl",           node_persona_hitl)
 _builder.add_node("persona_evaluation",    node_persona_evaluation)
@@ -95,18 +94,17 @@ _builder.set_entry_point("vision")
 _builder.add_edge("vision",               "vision_hitl")
 _builder.add_edge("vision_hitl",            "vision_clarification")
 _builder.add_edge("vision_clarification", "cross_section_hitl")
-_builder.add_edge("cross_section_hitl",         "persona_hitl")
+_builder.add_edge("cross_section_hitl",         "typology")
+_builder.add_edge("typology",               "persona_hitl")
 _builder.add_edge("persona_hitl",               "persona_evaluation_current")
-_builder.add_edge("persona_evaluation_current", "typology")
-_builder.add_edge("typology",               "identified_issues")
+_builder.add_edge("persona_evaluation_current", "identified_issues")
 _builder.add_edge("identified_issues",          "identified_issues_hitl")
 _builder.add_edge("identified_issues_hitl",     "router")
 _builder.add_edge("router",                 "query_rewrite")
 _builder.add_edge("query_rewrite",          "crag_retrieval")
 _builder.add_edge("crag_retrieval",         "ideation")
 _builder.add_edge("ideation",               "hitl_review")
-_builder.add_edge("hitl_review",          "specialist_agents")
-_builder.add_edge("specialist_agents",    "design_alternatives")
+_builder.add_edge("hitl_review",          "design_alternatives")
 _builder.add_edge("design_alternatives",  "persona_evaluation")
 # Supervisor and its retry_retrieval/retry_typology/retry_persona/retry_specialist
 # paths were removed: once the 5 alternatives are generated, no further Gemini
@@ -199,10 +197,10 @@ def run_full_pipeline(
     print("=" * 60)
 
     from dual_retrieval.core import clear_retrieval_cache
-    from dual_agents.specialist import clear_specialist_caches
+    from dual_agents.meta import clear_agent_tool_cache
     from dual_agents.mediator import reset_rag_diversity_cache
     clear_retrieval_cache()
-    clear_specialist_caches()
+    clear_agent_tool_cache()
     reset_rag_diversity_cache()
 
     osm_data_raw = None
@@ -259,7 +257,6 @@ def run_full_pipeline(
         "cross_section": None,
         "hitl_corrected_lane_count": None,
         "router_result": {},
-        "specialist_outputs": [],
         "design_alternatives": [],
         "recommended_alternative_index": 0,
         "recommended_tier_indices": {},
@@ -298,7 +295,7 @@ def run_full_pipeline(
         # resume past every interrupt_before pause (vision_hitl, cross_section_hitl,
         # persona_hitl, identified_issues_hitl) in the same call — note that
         # "hitl_review" is a plain graph node, not an interrupt point, so nothing
-        # stops the run before specialist_agents/design_alternatives/.../
+        # stops the run before design_alternatives/.../
         # synthesize_report either. In that case there is no second phase to run:
         # calling stream_until_done_or_pause again with state=None on a thread whose
         # snapshot.next is already empty does not "resume" anything meaningful — it

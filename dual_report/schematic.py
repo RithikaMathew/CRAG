@@ -122,7 +122,7 @@ def _cross_section_unavailable_note():
 
 
 
-def _build_section5_md(architect_consensus, equity_md, post_persona_md,
+def _build_section5_md(architect_consensus, equity_md,
                        cross_section_note="", interventions=None, ranked=None,
                        confirmed_row_ft=None, cross_section=None):
     segs = _split_consensus_segments(architect_consensus)
@@ -132,25 +132,22 @@ def _build_section5_md(architect_consensus, equity_md, post_persona_md,
     out.append("_All interventions are listed below. "
                "Rows highlighted with ★ were added after persona refinement._\n")
 
-    ranked_ivs = [r["intervention"] for r in (ranked or [])]
-    pd_ivs_s7  = [iv for iv in (interventions or []) if iv.get("persona_driven")]
-    all_ivs    = ranked_ivs + pd_ivs_s7
+    # "persona_driven"-based post-refinement additions removed (this
+    # session) — confirmed dead repo-wide, nothing sets this key. All
+    # interventions now come from `ranked` only.
+    all_ivs = [r["intervention"] for r in (ranked or [])]
 
     if all_ivs:
         out.append("| # | Title | Track | Design Dimension | Standard | Priority |")
         out.append("|---|---|---|---|---|---|")
         for n, iv in enumerate(all_ivs, 1):
-            is_new   = iv.get("persona_driven", False)
-            star     = " ★" if is_new else ""
-            title    = (iv.get("title") or f"Intervention {n}").replace("|", "/") + star
+            title    = (iv.get("title") or f"Intervention {n}").replace("|", "/")
             track    = (iv.get("track") or "?").capitalize()
             dim      = (iv.get("design_dimension") or "—").replace("_", " ").replace("|", "/")
             standard = (iv.get("standard_cited") or "—").replace("|", "/")
-            priority = (iv.get("intervention_priority") or ("—" if not is_new else "New")).replace("|", "/")
+            priority = (iv.get("intervention_priority") or "—").replace("|", "/")
             out.append(f"| {n} | {title} | {track} | {dim} | {standard} | {priority} |")
         out.append("")
-        if pd_ivs_s7:
-            out.append("_★ = Added after persona refinement (not scored)._\n")
     else:
         out.append("_No interventions available._")
     out.append("")

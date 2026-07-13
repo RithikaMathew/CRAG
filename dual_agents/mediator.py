@@ -160,7 +160,6 @@ def _retrieve_rag_sources_for_alternative(alt: dict, vision_desc: str = "") -> l
 def run_mediator(
     current_alternative: dict,
     skeptic_result: dict,
-    specialist_outputs: list,
     clarification_answers: dict = None,
     vision_desc: str = "",
     typology: str = "",
@@ -168,6 +167,7 @@ def run_mediator(
     row_ft: float = None,
     prior_names: list = None,
     persona_evals: dict = None,
+    persona_evals_history: list = None,
     oneway: bool = False,
     correction_memory: list = None,
     row_validation_feedback: str = "",
@@ -272,6 +272,30 @@ def run_mediator(
                 + "\n".join(_plines) + "\n"
             )
 
+    _persona_history_block = ""
+    if persona_evals_history:
+        _hlines = []
+        for _entry in persona_evals_history[-3:]:
+            _rnd = _entry.get("round")
+            _alt_name = _entry.get("alternative")
+            for pname, pdata in (_entry.get("evals") or {}).items():
+                _sig = (
+                    pdata.get("objections")
+                    or pdata.get("persona_thoughts")
+                    or pdata.get("key_concern")
+                )
+                if not _sig:
+                    continue
+                if isinstance(_sig, list):
+                    _sig = "; ".join(str(s) for s in _sig[:2])
+                _hlines.append(f"  Round {_rnd} ({_alt_name}) [{pname}]: {_sig}")
+        if _hlines:
+            _persona_history_block = (
+                "\nPERSONA REACTION HISTORY (prior rounds — track what's already been\n"
+                "raised across the loop, don't just react to this round in isolation):\n"
+                + "\n".join(_hlines) + "\n"
+            )
+
     _current_iv_count = len(current_alternative.get("interventions") or [])
     _iv_titles = [iv.get("title", "?") for iv in (current_alternative.get("interventions") or [])]
 
@@ -322,13 +346,13 @@ def run_mediator(
         f"CURRENT ALTERNATIVE has {_current_iv_count} interventions: {_iv_titles}\n"
         f"CURRENT ALTERNATIVE (full):\n{json.dumps(current_alternative, indent=2)}\n\n"
         f"SKEPTIC ATTACKS:\n{json.dumps(attacks, indent=2)}\n\n"
-        f"SPECIALIST OUTPUTS:\n{json.dumps(specialist_outputs, indent=2)}\n\n"
         f"CLARIFICATIONS: {json.dumps(clarification_answers or {}, indent=2)}\n\n"
         f"VISION (truncated): {(vision_desc or '')}\n"
         f"TYPOLOGY: {typology}\n"
         f"{xsec_context}\n"
         f"{_prior_block}"
         f"{_persona_block}"
+        f"{_persona_history_block}"
         f"{_design_guidance}"
         f"{_oneway_constraint}\n"
         "PARKING REMOVAL GATE — applies any time this alternative removes or converts a parking lane:\n"
@@ -374,11 +398,8 @@ def run_mediator(
         '    {"attack": "VERBATIM text of the skeptic attack from SKEPTIC ATTACKS above", '
         '"resolution": "specific change made that resolves it"}\n'
         "  ],\n"
-        '  "accepted_tradeoffs": ["..."]\n'
-        "}\n"
-        "IMPORTANT: \"attack\" fields in attacks_resolved must be copied VERBATIM from the "
-        "SKEPTIC ATTACKS list (including any items carried over from a prior round's "
-        "unresolved_from_history) — this is how the system tracks whether fixes actually hold."
+        '  "accepted_tradeoffs": ["we accept reduced transit speed because...", ...]\n'
+        "}"
     )
     log_token_usage("mediator_agent", prompt, max_context=120000)
     _log_prompt("mediator_agent", prompt)
@@ -488,10 +509,10 @@ def run_mediator(
 def run_mediator_critique(
     concept: dict,
     skeptic_result: dict,
-    specialist_outputs: list,
     clarification_answers: dict = None,
     vision_desc: str = "",
     typology: str = "",
+    target_philosophy: dict = None,
     xsec_context: str = "",
     oneway: bool = False,
     correction_memory: list = None,
@@ -547,45 +568,78 @@ def run_mediator_critique(
         f"Tradeoffs: {concept.get('tradeoffs', '')}\n"
     )
 
+    # Reuse the existing retrieval helper (already builds a query from
+    # design_specs/rationale/tradeoffs and dedupes sources across this run)
+    # so any design_suggestions the mediator proposes can cite a real source
+    # instead of being an unsupported opinion.
+    _mediator_sources = []
+    try:
+        _mediator_sources = _retrieve_rag_sources_for_alternative(concept, vision_desc=vision_desc)
+    except Exception as e:
+        print(f"  [MediatorCritique] source retrieval failed ({e}) — proceeding without citations.")
+    _sources_block = ""
+    if _mediator_sources:
+        _sources_block = (
+            "\nAVAILABLE SOURCES (cite by name in design_suggestions where relevant, "
+            "e.g. '[source: NACTO Urban Bikeway Design Guide]' — only cite a source if "
+            "it actually supports the specific suggestion, do not cite decoratively):\n"
+            + "\n".join(f"  - {s}" for s in _mediator_sources)
+            + "\n"
+        )
+
+    _philosophy_block = ""
+    if target_philosophy:
+        _philosophy_block = (
+            f"\nASSIGNED PHILOSOPHY: {target_philosophy.get('name', 'Unknown')}\n"
+            f"OBJECTIVE: {target_philosophy.get('objective', 'Unknown')}\n"
+        )
+
     prompt = (
         _facts_block
-        + "You are a Complete Streets mediator running in CRITIQUE-ONLY mode.\n"
-        "You are NOT generating a new design alternative. A separate model already "
-        "produced the concept below; your only job is to judge it against the "
-        "skeptic's attacks and report what it resolves, partially resolves, or "
-        "fails to resolve.\n\n"
+        + "You are a Complete Streets mediator acting as a constraint-aware EDITOR.\n"
+        "A separate model already produced the concept below. Your job is to address the "
+        "skeptic's attacks and output textual design tweaks/suggestions to fix those attacks. "
+        "CRITICALLY: You must PRESERVE the concept's ASSIGNED PHILOSOPHY. Do not attempt "
+        "to 'balance everything out' or revert the design back to a generic Complete Street. "
+        "If the skeptic attacked an intentional trade-off required by the philosophy, ignore "
+        "the attack. Only fix genuine engineering, operational, or safety violations.\n\n"
         f"CONCEPT BEING EVALUATED:\n{_concept_text}\n"
+        f"{_philosophy_block}\n"
         f"SKEPTIC ATTACKS:\n{json.dumps(attacks, indent=2)}\n\n"
-        f"SPECIALIST OUTPUTS:\n{json.dumps(specialist_outputs, indent=2)}\n\n"
         f"CLARIFICATIONS: {json.dumps(clarification_answers or {}, indent=2)}\n\n"
         f"VISION (truncated): {(vision_desc or '')}\n"
         f"TYPOLOGY: {typology}\n"
         f"{xsec_context}\n"
         f"{_oneway_note}\n"
-        "Return ONLY valid JSON — no next_alternative, no cross_section, no "
-        "interventions, no design_specs, no rag_sources. This call produces "
-        "critique fields only:\n"
+        f"{_sources_block}"
+        "Return ONLY valid JSON. Provide 'design_suggestions' as text that will be appended "
+        "to the concept's design_specs to fix the valid attacks without changing the base "
+        "philosophy. Do not return cross_section or interventions.\n"
         "{\n"
         '  "attacks_resolved": [\n'
         '    {"attack": "VERBATIM text of the skeptic attack", '
         '"resolution": "what in the concept resolves it, or empty if unresolved", '
         '"status": "resolved" | "partial" | "unresolved"}\n'
         "  ],\n"
-        '  "unresolved_from_history": ["attacks the concept does not address, verbatim"],\n'
+        '  "design_suggestions": "Add loading zones at the corners, provide vertical separators...",\n'
+        '  "sources_cited": ["exact source name from AVAILABLE SOURCES above, only if actually used"],\n'
         '  "accepted_tradeoffs": ["trade-offs implied by this concept"],\n'
         '  "critique_summary": "2-3 sentences a downstream concept-generation prompt '
         'can use as feedback for the next round"\n'
         "}\n"
-        "IMPORTANT: \"attack\" fields must be copied VERBATIM from SKEPTIC ATTACKS above."
+        "IMPORTANT: \"attack\" fields must be copied VERBATIM from SKEPTIC ATTACKS above. "
+        "\"sources_cited\" must ONLY contain names copied verbatim from AVAILABLE SOURCES "
+        "above — never invent or paraphrase a source name."
     )
     log_token_usage("mediator_critique_only", prompt, max_context=120000)
     _log_prompt("mediator_critique_only", prompt)
 
     default = {
         "attacks_resolved": [],
-        "unresolved_from_history": [],
+        "design_suggestions": "",
+        "sources_cited": [],
         "accepted_tradeoffs": [],
-        "critique_summary": "",
+        "critique_summary": ""
     }
 
     _active_prompt = prompt
@@ -595,6 +649,13 @@ def run_mediator_critique(
             if not isinstance(parsed, dict):
                 raise ValueError(f"Expected JSON object, got {type(parsed).__name__}")
             default.update(parsed)
+            # Guard against hallucinated citations: only keep sources that were
+            # actually offered to the LLM in AVAILABLE SOURCES.
+            _valid_sources = set(_mediator_sources)
+            default["sources_cited"] = [
+                s for s in (default.get("sources_cited") or [])
+                if isinstance(s, str) and s in _valid_sources
+            ]
             break
         except Exception as e:
             if _attempt == 0:
@@ -644,7 +705,6 @@ def _cross_section_structurally_different(prev_xs: list, new_xs: list) -> bool:
 
 def _run_exploratory_mediator(
     option_a: dict,
-    specialist_outputs: list,
     vision_desc: str,
     typology: str,
     clarification_answers: dict,
@@ -654,6 +714,7 @@ def _run_exploratory_mediator(
     prior_names: list,
     relax_target: str = None,
     persona_eval_fn=None,
+    persona_evals_history: list = None,
 ) -> dict | None:
     """Generate one additional alternative via the mediator in "exploration
     mode" — used by the post-loop diversity guard when the main loop converged
@@ -680,8 +741,8 @@ def _run_exploratory_mediator(
             f"genuinely different spatial tradeoff by narrowing or removing "
             f"'{relax_target}' and reallocating that space to whichever "
             f"element would most improve safety or comfort for the user "
-            f"groups represented in the persona feedback and specialist "
-            f"outputs below. Mark '{relax_target}' with action 'narrow' or "
+            f"groups represented in the persona feedback below. "
+            f"Mark '{relax_target}' with action 'narrow' or "
             f"'remove' and the beneficiary element(s) with 'add' or 'widen'."
         )
     else:
@@ -689,8 +750,7 @@ def _run_exploratory_mediator(
             "Explore a genuinely different spatial tradeoff than this option, "
             "narrowing or removing a non-pedestrian/cycling element and "
             "reallocating that space toward whichever improvement would most "
-            "benefit the user groups represented in the persona feedback and "
-            "specialist outputs below."
+            "benefit the user groups represented in the persona feedback below."
         )
 
     _exploration_skeptic_result = {
@@ -700,12 +760,13 @@ def _run_exploratory_mediator(
     }
 
     mediator = run_mediator(
-        option_a, _exploration_skeptic_result, specialist_outputs,
+        option_a, _exploration_skeptic_result,
         clarification_answers, vision_desc, typology,
         xsec_context=xsec_context,
         row_ft=row_ft,
         prior_names=prior_names,
         persona_evals=persona_evals,
+        persona_evals_history=persona_evals_history,
         oneway=oneway,
     )
     next_alt = mediator.get("next_alternative")
